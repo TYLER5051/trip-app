@@ -20,6 +20,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/..")
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from dotenv import load_dotenv
+
+load_dotenv()
+
+SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL")
+if not SQLALCHEMY_DATABASE_URL:
+    raise RuntimeError("DATABASE_URL не задано. Додайте змінну DATABASE_URL у файл .env")
+
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+if not TEST_DATABASE_URL:
+    raise RuntimeError("TEST_DATABASE_URL не задано. Додайте змінну TEST_DATABASE_URL у файл .env")
+
+test_db_url = make_url(TEST_DATABASE_URL)
+db_url = make_url(SQLALCHEMY_DATABASE_URL)
+
+if test_db_url.database == db_url.database or test_db_url.database != "test_trip_db":
+    raise RuntimeError("TEST_DATABASE_URL задано не правильно")
+
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 
 import main 
 import models
@@ -35,6 +55,11 @@ TABLES = ["activities", "expense_shares", "expenses", "contributions", "item_ass
 def _cleanup():
     """Очищає всі таблиці та скидає лічильники id (щоб id не росли між тестами)."""
     with engine.begin() as conn:
+        db_name = conn.execute(text("SELECT current_database()")).scalar()
+
+        if db_name != test_db_url.database:
+            raise RuntimeError("TEST_DATABASE_URL задано не правильно")
+
         for table in TABLES:
             conn.execute(text(f"DELETE FROM {table}"))
         for table in ["items", "categories", "trips", "users", "contributions", "expenses", "expense_shares"]:
@@ -47,10 +72,14 @@ def _cleanup():
 @pytest.fixture(scope="session")
 def client():
     """Клієнт, який «ходить» у наш API замість браузера (без HTTP-сервера)."""
-    # Перестворюємо схему, щоб CheckConstraint / server_default з моделей
-    # гарантовано потрапили в тестову БД (create_all не міняє існуючі таблиці).
-    models.Base.metadata.drop_all(bind=engine)
-    models.Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        db_name = conn.execute(text("SELECT current_database()")).scalar()
+
+        if db_name != test_db_url.database:
+            raise RuntimeError("TEST_DATABASE_URL задано не правильно")
+
+        models.Base.metadata.drop_all(bind=conn)
+        models.Base.metadata.create_all(bind=conn)
 
     with TestClient(main.app) as test_client:
         yield test_client

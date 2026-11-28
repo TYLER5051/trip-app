@@ -10,6 +10,11 @@
 
     docker compose up -d db
 
+Тести працюють з **окремою тестовою базою** `test_trip_db`, яка створюється
+автоматично (через `init.sql`) під час першої ініціалізації PostgreSQL.
+`TEST_DATABASE_URL` у `.env` має вказувати саме на `test_trip_db`. Dev-база
+(`trip_db`) тестами не очищується.
+
 Окремі групи:
 
     venv/Scripts/python -m pytest tests/auth tests/trips -v
