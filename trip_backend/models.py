@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, Date, DateTime, ForeignKey, Table, UniqueConstraint, Index, CheckConstraint, Numeric, text
+from sqlalchemy import Column, Integer, String, Boolean, Date, DateTime, ForeignKey, Table, UniqueConstraint, Index, CheckConstraint, Numeric, text, UUID
 from sqlalchemy.orm import relationship
 from database import Base
 from datetime import datetime, timezone
@@ -24,9 +24,11 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
-    hashed_password = Column(String)
+    hashed_password = Column(String, nullable=True)
     token_version = Column(Integer, default=1, nullable=False)
-    avatar_color = Column(String, default=None)
+    avatar_color = Column(String, default=None, nullable=True)
+    is_deleted = Column(Boolean, nullable=False, default=False, server_default="false")
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     owned_trips = relationship("Trip", back_populates="owner")
     participating_trips = relationship("Trip", secondary=trip_users, back_populates="participants")
@@ -119,10 +121,10 @@ class Contribution(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     trip_id = Column(Integer, ForeignKey("trips.id", ondelete="CASCADE"), nullable=False, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
     amount = Column(Numeric(12, 2), nullable=False)
     note = Column(String(length=200), nullable=True,)
-    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     trip = relationship("Trip", back_populates="contributions")
@@ -141,9 +143,9 @@ class Expense(Base):
     name = Column(String(length=100), nullable=False)
     amount = Column(Numeric(12, 2), nullable=False)
     paid_from_pool = Column(Boolean, nullable=False, default=True)
-    paid_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    paid_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True)
     note = Column(String(length=200), nullable=True)
-    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     shares = relationship("ExpenseShare", back_populates="expense", cascade="all, delete-orphan", passive_deletes=True)
@@ -155,12 +157,55 @@ class ExpenseShare(Base):
     __tablename__ = "expense_shares"
     __table_args__ = (
         CheckConstraint("amount > 0", name="ck_expense_shares_amount_positive"),
-        Index("ix_expense_shares_expense_user", "expense_id", "user_id", unique=True, postgresql_where=text("user_id IS NOT NULL"))
+        Index("ix_expense_shares_expense_user", "expense_id", "user_id", unique=True)
     )
 
     id = Column(Integer, primary_key=True, index=True)
     expense_id = Column(Integer, ForeignKey("expenses.id", ondelete="CASCADE"), nullable=False, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
     amount = Column(Numeric(12, 2), nullable=False)
     expense = relationship("Expense", back_populates="shares")
     user = relationship("User")
+
+class FinancialTransaction(Base):
+    __tablename__ = "financial_transactions"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_financial_transactions_amount_positive"),
+        CheckConstraint("type IN ('repayment', 'bank_payout', 'reversal')", name="ck_financial_transactions_type_correct"),
+        CheckConstraint(
+            """
+            (type = 'repayment' AND from_user_id IS NOT NULL AND to_user_id IS NOT NULL AND reversal_of_id IS NULL)
+            OR
+            (type = 'bank_payout' AND from_user_id IS NULL AND to_user_id IS NOT NULL AND reversal_of_id IS NULL)
+            OR
+            (type = 'reversal' AND from_user_id IS NULL AND to_user_id IS NULL AND reversal_of_id IS NOT NULL)
+            """,
+            name="ck_financial_transactions_type_fields"
+        ),
+        CheckConstraint("type <> 'repayment' OR from_user_id <> to_user_id", name="ck_financial_transactions_repayment_check"),
+        CheckConstraint(
+            "NOT (type IN ('bank_payout', 'repayment') AND idempotency_key IS NULL)",
+            name="ck_financial_transactions_idempotency_required"
+        ),
+        CheckConstraint("reversal_of_id IS DISTINCT FROM id", name="ck_financial_transactions_no_self_reversal"),
+        Index("ix_financial_transactions_trip_created", "trip_id", "created_at"),
+        Index("ix_financial_transactions_trip_idempotency", "trip_id", "idempotency_key", unique=True, postgresql_where=text("idempotency_key IS NOT NULL")),
+        Index("ix_financial_transactions_reversal_of", "reversal_of_id", unique=True, postgresql_where=text("reversal_of_id IS NOT NULL"))
+    )
+
+    id = Column(Integer, primary_key=True)
+    trip_id = Column(Integer, ForeignKey("trips.id", ondelete="CASCADE"), nullable=False)
+    type = Column(String, nullable=False)
+    from_user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True)
+    to_user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True)
+    amount = Column(Numeric(12, 2), nullable=False)
+    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    reversal_of_id = Column(Integer, ForeignKey("financial_transactions.id", ondelete="RESTRICT"), nullable=True)
+    idempotency_key = Column(UUID, nullable=True)
+
+    from_user = relationship("User", foreign_keys=[from_user_id])
+    to_user = relationship("User", foreign_keys=[to_user_id])
+    created_by = relationship("User", foreign_keys=[created_by_id])
+    trip = relationship("Trip")
+    original_transaction = relationship("FinancialTransaction", remote_side=[id])

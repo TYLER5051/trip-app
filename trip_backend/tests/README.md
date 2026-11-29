@@ -29,5 +29,7 @@
 - `budget/`     — Блок 3+5: внески/витрати/частки (CRUD, касовий контроль банку, гібридний спліт),
   баланси та розрахунки (overview/settlement), блокування видалення учасника з фінансами (Блок 4),
   NULL-ання фінзаписів під час видалення акаунта (Блок 4);
+- `database/`   — Блок 1 (модельні, без API): FinancialTransaction (CHECK/unique/FK, RESTRICT/CASCADE),
+  нові поля User; працюють через фікстуру db_session;
 - `activity/`   — стрічка активності (Activity feed);
 - `perf/`       — Блок 2: продуктивність після `expire_on_commit=False`, каскадні видалення, конкурентні запити (гонки), rate-limit, healthz/CORS.
