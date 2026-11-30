@@ -2,12 +2,13 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN
 
 from database import get_db
-from deps import get_current_user, get_accessible_trip, ensure_active_trip
+from deps import get_current_user, get_accessible_trip, ensure_active_trip, user_is_member, ensure_trip_access
 from activity_log import log_activity
 from rate_limit import limiter
+from finance import lock_trip, bump_finance_version
 
 import models, schemas
 
@@ -95,39 +96,51 @@ def _compute_balances(db: Session, trip: models.Trip) -> schemas.BudgetOverviewR
         .all()
     )
 
-    balances = {
-        u.id: {"user": u, "contributed": Decimal("0"), "paid_by_self": Decimal("0"), "share_costs": Decimal("0")}
-        for u in trip.participants
-    }
-    if trip.owner_id is not None:
-        balances[trip.owner_id] = {
-            "user": trip.owner, "contributed": Decimal("0"), "paid_by_self": Decimal("0"), "share_costs": Decimal("0")
-        }
+    active_user_ids = {u.id for u in trip.participants}
 
-    deleted_contributed = deleted_paid_by_self = deleted_share_costs = Decimal("0")
+    if trip.owner_id is not None:
+        active_user_ids.add(trip.owner_id)
+
+    financial_user_ids = active_user_ids.copy()
+
+    for c in contributions:
+        financial_user_ids.add(c.user_id)
+
+    for e in expenses:
+        if not e.paid_from_pool and e.paid_by_user_id is not None:
+            financial_user_ids.add(e.paid_by_user_id)
+        for s in e.shares:
+            financial_user_ids.add(s.user_id)
+
+    financial_users = db.query(models.User).filter(models.User.id.in_(financial_user_ids)).order_by(models.User.id).all()
+
+    balances = {
+        u.id: {
+            "user": u, 
+            "contributed": Decimal("0"), 
+            "paid_by_self": Decimal("0"), 
+            "share_costs": Decimal("0"), 
+            "is_former": u.id not in active_user_ids or u.is_deleted, 
+            "is_deleted": u.is_deleted
+        }
+        for u in financial_users
+    }
+
     total_contributions = total_pool_expense = total_expenses = Decimal("0")
 
     for c in contributions:
         total_contributions += c.amount
-        if c.user_id is not None and c.user_id in balances:
-            balances[c.user_id]["contributed"] += c.amount
-        else:
-            deleted_contributed += c.amount
+        balances[c.user_id]["contributed"] += c.amount
 
     for e in expenses:
         total_expenses += e.amount
         if e.paid_from_pool:
             total_pool_expense += e.amount
-        elif e.paid_by_user_id is not None and e.paid_by_user_id in balances:
+        elif e.paid_by_user_id is not None:
             balances[e.paid_by_user_id]["paid_by_self"] += e.amount
-        else:
-            deleted_paid_by_self += e.amount
 
         for share in e.shares:
-            if share.user_id is not None and share.user_id in balances:
-                balances[share.user_id]["share_costs"] += share.amount
-            else:
-                deleted_share_costs += share.amount
+            balances[share.user_id]["share_costs"] += share.amount
 
     participants = [
         schemas.ParticipantBalance(
@@ -136,6 +149,8 @@ def _compute_balances(db: Session, trip: models.Trip) -> schemas.BudgetOverviewR
             paid_by_self=d["paid_by_self"],
             share_costs=d["share_costs"],
             net=d["contributed"] + d["paid_by_self"] - d["share_costs"],
+            is_former=d["is_former"],
+            is_deleted=d["is_deleted"]
         )
         for d in balances.values()
     ]
@@ -144,22 +159,14 @@ def _compute_balances(db: Session, trip: models.Trip) -> schemas.BudgetOverviewR
         bank_balance=total_contributions - total_pool_expense,
         total_contributions=total_contributions,
         total_expenses=total_expenses,
-        participants=participants,
-        deleted_users=schemas.DeleteUsersSummary(
-            contributed=deleted_contributed,
-            share_costs=deleted_share_costs,
-            net=deleted_contributed + deleted_paid_by_self - deleted_share_costs,
-        ),
+        participants=participants
     )
 
 
-def _compute_settlement(balances, bank_balance: Decimal) -> schemas.SettlementResponse:
-    """Скільки і кому виплатити з банку та хто кому переказує.
-    Видалених користувачів (user=None) виключаємо — вони покриті через bank_balance/nоту."""
+def _compute_settlement(balances: list[schemas.ParticipantBalance], bank_balance: Decimal, finance_version: int) -> schemas.SettlementResponse:
     working = {
-        p.user.id: {"user": p.user, "net": p.net}
+        p.user.id: {"user": p.user, "net": p.net, "is_former": p.is_former, "is_deleted": p.is_deleted}
         for p in balances
-        if p.user is not None
     }
 
     creditors = [item for item in working.values() if item["net"] > Decimal("0")]
@@ -169,28 +176,38 @@ def _compute_settlement(balances, bank_balance: Decimal) -> schemas.SettlementRe
 
     if bank_balance > Decimal("0") and sum_pos > Decimal("0"):
         ratio = Decimal("1") if bank_balance >= sum_pos else bank_balance / sum_pos
-        raw_payouts = [
-            {"item": item, "payout": (item["net"] * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)}
-            for item in creditors
-        ]
+        raw_payouts = []
 
-        total_payouts = sum((p["payout"] for p in raw_payouts), Decimal("0"))
+        for item in creditors:
+            payout = item["net"] * ratio
+            rounded_payout = payout.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            raw_payouts.append({
+                "item": item,
+                "payout": payout,
+                "rounded_payout": rounded_payout,
+                "remainder": payout - rounded_payout
+            })
+
+        total_payouts = sum((p["rounded_payout"] for p in raw_payouts), Decimal("0"))
         diff = min(bank_balance, sum_pos) - total_payouts
-        if diff != Decimal("0"):
-            max(raw_payouts, key=lambda p: p["item"]["net"])["payout"] += diff
+        coins = int(diff/Decimal("0.01"))
+
+        raw_payouts.sort(key=lambda x: (-x["remainder"], x["item"]["user"].id))
+        for p in raw_payouts[:coins]:
+            p["rounded_payout"] += Decimal("0.01")
 
         for p in raw_payouts:
-            if p["payout"] > Decimal("0"):
-                p["item"]["net"] -= p["payout"]
-                bank_payouts.append(schemas.BankPayout(user=p["item"]["user"], amount=p["payout"]))
+            if p["rounded_payout"] > Decimal("0"):
+                p["item"]["net"] -= p["rounded_payout"]
+                bank_payouts.append(schemas.BankPayout(user=p["item"]["user"], amount=p["rounded_payout"], is_former=p["item"]["is_former"], is_deleted=p["item"]["is_deleted"]))
 
     debtors = [
-        {"user": item["user"], "amount": abs(item["net"])}
+        {"user": item["user"], "amount": abs(item["net"]), "is_former": item["is_former"], "is_deleted": item["is_deleted"]}
         for item in working.values()
         if item["net"] < Decimal("0")
     ]
     rem_creditors = [
-        {"user": item["user"], "amount": item["net"]}
+        {"user": item["user"], "amount": item["net"], "is_former": item["is_former"], "is_deleted": item["is_deleted"]}
         for item in working.values()
         if item["net"] > Decimal("0")
     ]
@@ -198,15 +215,23 @@ def _compute_settlement(balances, bank_balance: Decimal) -> schemas.SettlementRe
     transfers: list[schemas.SettlementTransfer] = []
 
     while debtors and rem_creditors:
-        debtors.sort(key=lambda x: x["amount"], reverse=True)
-        rem_creditors.sort(key=lambda x: x["amount"], reverse=True)
+        debtors.sort(key=lambda x: (-x["amount"], x["user"].id))
+        rem_creditors.sort(key=lambda x: (-x["amount"], x["user"].id))
 
         debtor = debtors[0]
         creditor = rem_creditors[0]
         amount = min(debtor["amount"], creditor["amount"])
 
         transfers.append(
-            schemas.SettlementTransfer(from_user=debtor["user"], to_user=creditor["user"], amount=amount)
+            schemas.SettlementTransfer(
+                from_user=debtor["user"], 
+                to_user=creditor["user"], 
+                from_is_former=debtor["is_former"], 
+                from_is_deleted=debtor["is_deleted"], 
+                to_is_former=creditor["is_former"], 
+                to_is_deleted=creditor["is_deleted"], 
+                amount=amount
+            )
         )
         debtor["amount"] -= amount
         creditor["amount"] -= amount
@@ -215,28 +240,32 @@ def _compute_settlement(balances, bank_balance: Decimal) -> schemas.SettlementRe
         if creditor["amount"] == Decimal("0"):
             rem_creditors.pop(0)
 
-    note_parts: list[str] = []
-    if bank_balance > sum_pos:
-        note_parts.append(
-            f"У банку залишилося {bank_balance - sum_pos} нерозподілених коштів (внески видалених учасників)."
-        )
-    if debtors or rem_creditors:
-        note_parts.append(
-            "Частина взаєморозрахунків не перекрита через частки або оплати видалених учасників."
-        )
-
     return schemas.SettlementResponse(
         bank_balance=bank_balance,
+        finance_version=finance_version,
         transfers=transfers,
-        bank_payouts=bank_payouts,
-        deleted_users_note=" ".join(note_parts) if note_parts else None,
+        bank_payouts=bank_payouts
     )
 
+def _is_active_financial_user(
+    trip: models.Trip,
+    user_id: int
+) -> bool:
+    active_users = [u for u in trip.participants]
 
-def _lock_trip(db: Session, trip: models.Trip) -> None:
-    """Блокує рядок trip FOR UPDATE, щоб виключити перегони за залишком банку."""
-    db.query(models.Trip).filter(models.Trip.id == trip.id).with_for_update().first()
+    if trip.owner_id is not None:
+        active_users.append(trip.owner)
 
+    return any(u.id == user_id and not u.is_deleted for u in active_users)
+
+def _ensure_expense_editable(
+    trip: models.Trip,
+    expense: models.Expense
+) -> None:
+    has_inactive_payer = not expense.paid_from_pool and not _is_active_financial_user(trip, expense.paid_by_user_id)
+    has_inactive_share = any(not _is_active_financial_user(trip, s.user_id) for s in expense.shares)
+    if has_inactive_payer or has_inactive_share:
+        raise HTTPException(status_code=400, detail="Не можна змінювати витрату за участю колишніх або видалених користувачів")
 
 def _can_manage(current_user: models.User, trip: models.Trip, obj) -> bool:
     """Редагувати/видаляти запис може його автор або організатор поїздки."""
@@ -338,9 +367,12 @@ def get_settlement(
     trip_id: int,
     db: Session = Depends(get_db),
     trip: models.Trip = Depends(get_accessible_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
     overview = _compute_balances(db, trip)
-    return _compute_settlement(overview.participants, overview.bank_balance)
+    return _compute_settlement(overview.participants, overview.bank_balance, trip.finance_version)
 
 
 @router.post("/contributions", response_model=schemas.ContributionResponse)
@@ -352,8 +384,9 @@ def create_contribution(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     contribution = models.Contribution(
         trip_id=trip.id,
@@ -363,10 +396,11 @@ def create_contribution(
         created_by_id=current_user.id,
     )
     db.add(contribution)
-    db.flush()
-    log_activity(db, trip.id, current_user.id, "contribution_added",
-                 {"contribution_id": contribution.id, "amount": str(contribution.amount)})
     try:
+        db.flush()
+        log_activity(db, trip.id, current_user.id, "contribution_added",
+                     {"contribution_id": contribution.id, "amount": str(contribution.amount)})
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -386,12 +420,16 @@ def update_contribution(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     contribution = _get_contribution(db, trip.id, contribution_id, for_update=True)
     if not _can_manage(current_user, trip, contribution):
         raise HTTPException(status_code=403, detail="Ви можете змінювати лише власні внески (або організатор)")
+
+    if not _is_active_financial_user(trip, contribution.user_id):
+        raise HTTPException(status_code=400, detail="Не можна змінювати внесок колишнього або видаленого учасника")
 
     fields = payload.model_dump(exclude_unset=True)
     if not fields:
@@ -409,6 +447,7 @@ def update_contribution(
                  {"contribution_id": contribution.id, "amount": str(contribution.amount)})
 
     try:
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -427,18 +466,23 @@ def delete_contribution(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     contribution = _get_contribution(db, trip.id, contribution_id, for_update=True)
     if not _can_manage(current_user, trip, contribution):
         raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні внески (або організатор)")
+
+    if not _is_active_financial_user(trip, contribution.user_id):
+            raise HTTPException(status_code=400, detail="Не можна змінювати внесок колишнього або видаленого учасника")
 
     _check_bank_after(db, trip.id, excluding_contribution_id=contribution.id)
 
     log_activity(db, trip.id, current_user.id, "contribution_deleted",
                  {"contribution_id": contribution.id, "amount": str(contribution.amount)})
     try:
+        bump_finance_version(trip)
         db.delete(contribution)
         db.commit()
     except IntegrityError:
@@ -456,10 +500,12 @@ def create_expense(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
-    _split_check(trip, payload.amount, payload.paid_by_user_id, payload.shares)
+    paid_by_user_id = None if payload.paid_from_pool else payload.paid_by_user_id
+    _split_check(trip, payload.amount, paid_by_user_id, payload.shares)
     _check_bank_after(db, trip.id, new_pool_expense_amount=payload.amount if payload.paid_from_pool else Decimal("0"))
 
     expense = models.Expense(
@@ -467,7 +513,7 @@ def create_expense(
         name=payload.name,
         amount=payload.amount,
         paid_from_pool=payload.paid_from_pool,
-        paid_by_user_id=payload.paid_by_user_id,
+        paid_by_user_id=paid_by_user_id,
         note=payload.note,
         created_by_id=current_user.id,
     )
@@ -479,6 +525,7 @@ def create_expense(
     log_activity(db, trip.id, current_user.id, "expense_added",
                  {"expense_id": expense.id, "name": expense.name, "amount": str(expense.amount)})
     try:
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -496,15 +543,15 @@ def update_expense(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     expense = _get_expense(db, trip.id, expense_id, for_update=True)
     if not _can_manage(current_user, trip, expense):
         raise HTTPException(status_code=403, detail="Ви можете змінювати лише власні витрати (або організатор)")
 
-    if any(s.user_id is None for s in expense.shares) or (not expense.paid_from_pool and expense.paid_by_user_id is None):
-        raise HTTPException(status_code=400, detail="Не можна редагувати витрату за участю видалених користувачів")
+    _ensure_expense_editable(trip, expense)
 
     fields = payload.model_dump(exclude_unset=True)
     if not fields:
@@ -514,8 +561,13 @@ def update_expense(
     paid_from_pool = fields["paid_from_pool"] if fields.get("paid_from_pool") is not None else expense.paid_from_pool
     paid_by_user_id = fields["paid_by_user_id"] if "paid_by_user_id" in fields else expense.paid_by_user_id
 
-    if not paid_from_pool and paid_by_user_id is None:
-        raise HTTPException(status_code=400, detail="Для особистої оплати потрібно вказати платника")
+    if paid_from_pool:
+        paid_by_user_id = None
+    else:
+        if paid_by_user_id is None:
+            raise HTTPException(status_code=400, detail="Для особистої оплати потрібно вказати платника")
+        if not _is_active_financial_user(trip, paid_by_user_id):
+            raise HTTPException(status_code=400, detail="Не можна змінювати внесок колишнього або видаленого учасника")
 
     if "shares" in fields:
         _split_check(trip, amount, paid_by_user_id, payload.shares)
@@ -545,6 +597,7 @@ def update_expense(
     log_activity(db, trip.id, current_user.id, "expense_updated",
                  {"expense_id": expense.id, "name": expense.name, "amount": str(expense.amount)})
     try:
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -561,16 +614,20 @@ def delete_expense(
     trip: models.Trip = Depends(get_accessible_trip),
     current_user: models.User = Depends(get_current_user),
 ):
+    lock_trip(db, trip)
     ensure_active_trip(trip)
-    _lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     expense = _get_expense(db, trip.id, expense_id, for_update=True)
     if not _can_manage(current_user, trip, expense):
         raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні витрати (або організатор)")
 
+    _ensure_expense_editable(trip, expense)
+
     log_activity(db, trip.id, current_user.id, "expense_deleted",
                  {"expense_id": expense.id, "name": expense.name, "amount": str(expense.amount)})
     try:
+        bump_finance_version(trip)
         db.delete(expense)
         db.commit()
     except IntegrityError:

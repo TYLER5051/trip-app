@@ -45,6 +45,7 @@ class Trip(Base):
     start_date = Column(Date, nullable=True)
     end_date = Column(Date, nullable=True)
     is_archived = Column(Boolean, nullable=False, default=False)
+    finance_version = Column(Integer, nullable=False, default=1, server_default="1")
 
     owner = relationship("User", back_populates="owned_trips")
     participants = relationship("User", secondary=trip_users, back_populates="participating_trips")

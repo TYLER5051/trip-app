@@ -85,7 +85,7 @@ def test_settlement_empty_trip(client, auth_headers):
     assert dec(st["bank_balance"]) == dec("0")
     assert st["transfers"] == []
     assert st["bank_payouts"] == []
-    assert st["deleted_users_note"] is None
+    assert st["finance_version"] == 1
 
 
 def test_settlement_bank_pays_creditors(client, auth_headers):

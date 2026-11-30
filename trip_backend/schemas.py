@@ -292,15 +292,12 @@ class BudgetListResponse(BaseModel):
     offset: int
 
 class ParticipantBalance(BaseModel):
-    user: UserResponse | None
+    user: UserResponse
     contributed: Decimal
     paid_by_self: Decimal
     share_costs: Decimal
-    net: Decimal
-
-class DeleteUsersSummary(BaseModel):
-    contributed: Decimal
-    share_costs: Decimal
+    is_former: bool
+    is_deleted: bool
     net: Decimal
 
 class BudgetOverviewResponse(BaseModel):
@@ -308,19 +305,24 @@ class BudgetOverviewResponse(BaseModel):
     total_contributions: Decimal
     total_expenses: Decimal
     participants: list[ParticipantBalance]
-    deleted_users: DeleteUsersSummary
 
 class SettlementTransfer(BaseModel):
     from_user: UserResponse
     to_user: UserResponse
+    from_is_former: bool
+    from_is_deleted: bool
+    to_is_former: bool
+    to_is_deleted: bool
     amount: Decimal
 
 class BankPayout(BaseModel):
     user: UserResponse
     amount: Decimal
+    is_former: bool
+    is_deleted: bool
 
 class SettlementResponse(BaseModel):
     bank_balance: Decimal
+    finance_version: int
     transfers: list[SettlementTransfer]
     bank_payouts: list[BankPayout]
-    deleted_users_note: str | None = None

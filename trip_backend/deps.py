@@ -58,6 +58,14 @@ def user_is_member(
         is not None
     )
 
+def ensure_trip_access(
+    db: Session,
+    trip: models.Trip,
+    current_user: models.User
+):
+    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
+            raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
+
 def get_accessible_trip(
     trip_id: int, 
     db: Session = Depends(get_db), 
@@ -71,9 +79,8 @@ def get_accessible_trip(
     if trip is None:
         raise HTTPException(status_code=404, detail="Поїздку не знайдено")
 
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-
+    ensure_trip_access(db, trip, current_user)
+    
     return trip
 
 def get_owned_trip(
