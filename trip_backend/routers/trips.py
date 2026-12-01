@@ -4,10 +4,11 @@ from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone, timedelta
 from database import get_db
-from deps import get_current_user, get_accessible_trip, get_owned_trip, user_is_member, ensure_active_trip, _ITEM_LOAD_OPTIONS
+from deps import get_current_user, get_accessible_trip, get_owned_trip, user_is_member, ensure_active_trip, lock_user, _ITEM_LOAD_OPTIONS
 from rate_limit import limiter
 from typing import List, Optional
 from activity_log import log_activity
+from finance import bump_finance_version
 import models, schemas
 import secrets
 
@@ -38,6 +39,8 @@ def create_trip(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    current_user = lock_user(db, current_user)
+
     db_trip = models.Trip(
         title=trip.title,
         owner_id=current_user.id,
@@ -104,7 +107,7 @@ def get_trips(
         base = base.filter(models.Trip.title.ilike(f"%{escaped}%", escape="\\"))
 
     total = base.count()
-    
+
     trips = (
         base.options(
             selectinload(models.Trip.owner),
@@ -189,7 +192,7 @@ def create_category_for_trip(
     ).first()
     if existing_cat:
         raise HTTPException(status_code=400, detail="Така категорія вже існує в цій поїздці")
-        
+
     new_cat = models.Category(name=category.name, trip_id=trip_id, created_by_id=current_user.id)
     db.add(new_cat)
     try:
@@ -396,6 +399,24 @@ def transfer_owner(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    transfer_user = db.get(models.User, transfer_request.new_owner_id)
+    users = [current_user]
+
+    if transfer_user is not None and transfer_user.id != current_user.id:
+        users.append(transfer_user)
+
+    users.sort(key=lambda x: x.id)
+
+    for u in users:
+        if u.id == current_user.id:
+            current_user = lock_user(db, u)
+        else:
+            try:
+                transfer_user = lock_user(db, u, status_code=404, check_token_version=False)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise exc
+                transfer_user = None
     trip = (
         db.query(models.Trip)
         .options(
@@ -403,6 +424,7 @@ def transfer_owner(
             selectinload(models.Trip.participants)
         )
         .filter(models.Trip.id == trip_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -417,19 +439,19 @@ def transfer_owner(
     if transfer_request.new_owner_id == current_user.id:
         raise HTTPException(status_code=400, detail="Ви вже є організатором")
 
-    user = db.get(models.User, transfer_request.new_owner_id)
-    if not user:
+    if transfer_user is None:
         raise HTTPException(status_code=404, detail="Користувача не знайдено")
 
-    if user not in trip.participants:
+    if transfer_user not in trip.participants:
         raise HTTPException(status_code=400, detail="Користувач не є учасником цієї поїздки")
 
-    trip.owner_id = user.id
-    trip.participants.remove(user)
+    trip.owner_id = transfer_user.id
+    trip.participants.remove(transfer_user)
 
     if current_user not in trip.participants:
         trip.participants.append(current_user)
 
+    bump_finance_version(trip)
     db.commit()
     trip = (
         db.query(models.Trip)
@@ -467,9 +489,9 @@ def unarchive_trip(
     trip.is_archived = False
     db.commit()
     trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
-    
+
     return trip
-    
+
 @router.delete("/{trip_id}/categories/{category_id}")
 @limiter.limit("30/minute")
 def delete_category(
@@ -503,7 +525,7 @@ def delete_category(
     if move_to is not None:
         if move_to == category_id:
             raise HTTPException(status_code=400, detail="Не можна перенести речі в категорію, яку зараз видаляєш")
-        
+
         target_category = (
             db.query(models.Category)
             .filter(
@@ -541,11 +563,11 @@ def delete_category(
 @limiter.limit("30/minute")
 def delete_trip(
     request: Request,
-    trip_id: int, 
+    trip_id: int,
     db: Session = Depends(get_db),
     trip: models.Trip = Depends(get_owned_trip)
 ):
     db.delete(trip)
     db.commit()
-    
+
     return {"message": "Поїздку успішно видалено"}

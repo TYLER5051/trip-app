@@ -11,6 +11,12 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     password: str = Field(min_length=8, max_length=72)
 
+    @field_validator("username")
+    def validate_username(cls, name):
+        if name.lower().startswith("deleted_"):
+            raise ValueError("Префікс deleted_ зарезервований системою")
+        return name
+
 class UserResponse(UserBase):
     id: int
     avatar_color: Optional[str] = None
@@ -33,6 +39,12 @@ class UserUpdate(BaseModel):
     avatar_color: Optional[str] = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
     current_password: Optional[str] = Field(default=None)
     model_config = ConfigDict(str_strip_whitespace=True)
+
+    @field_validator("username")
+    def validate_username(cls, name):
+        if isinstance(name, str) and name.lower().startswith("deleted_"):
+            raise ValueError("Префікс deleted_ зарезервований системою")
+        return name
 
 class CategoryBase(BaseModel):
     name: str = Field(min_length=2, max_length=50)
@@ -326,3 +338,17 @@ class SettlementResponse(BaseModel):
     finance_version: int
     transfers: list[SettlementTransfer]
     bank_payouts: list[BankPayout]
+
+class AccountStatusTrip(BaseModel):
+    title: str = Field(min_length=3, max_length=100)
+    trip_id: int
+
+class AccountStatusBalance(AccountStatusTrip):
+    net: Decimal
+
+class AccountStatusResponse(BaseModel):
+    can_delete: bool
+    trips_requiring_transfer: list[AccountStatusTrip]
+    trips_to_delete: list[AccountStatusTrip]
+    trips_to_archive: list[AccountStatusTrip]
+    unsettled_balances: list[AccountStatusBalance]

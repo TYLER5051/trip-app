@@ -8,7 +8,7 @@ from database import get_db
 from deps import get_current_user, get_accessible_trip, ensure_active_trip, user_is_member, ensure_trip_access
 from activity_log import log_activity
 from rate_limit import limiter
-from finance import lock_trip, bump_finance_version
+from finance import lock_trip, bump_finance_version, compute_balances
 
 import models, schemas
 
@@ -62,8 +62,8 @@ def _check_bank_after(
 
 def _member_ids(trip: models.Trip) -> set[int]:
     """ID учасників поїздки разом з організатором."""
-    ids = {u.id for u in trip.participants}
-    if trip.owner_id is not None:
+    ids = {u.id for u in trip.participants if not u.is_deleted}
+    if trip.owner_id is not None and not trip.owner.is_deleted:
         ids.add(trip.owner_id)
     return ids
 
@@ -85,82 +85,6 @@ def _split_check(
     shares_sum = sum((s.amount for s in shares), Decimal("0"))
     if shares_sum != amount:
         raise HTTPException(status_code=400, detail="Сума часток має дорівнювати загальній сумі витрати")
-
-
-def _compute_balances(db: Session, trip: models.Trip) -> schemas.BudgetOverviewResponse:
-    contributions = db.query(models.Contribution).filter(models.Contribution.trip_id == trip.id).all()
-    expenses = (
-        db.query(models.Expense)
-        .options(selectinload(models.Expense.shares))
-        .filter(models.Expense.trip_id == trip.id)
-        .all()
-    )
-
-    active_user_ids = {u.id for u in trip.participants}
-
-    if trip.owner_id is not None:
-        active_user_ids.add(trip.owner_id)
-
-    financial_user_ids = active_user_ids.copy()
-
-    for c in contributions:
-        financial_user_ids.add(c.user_id)
-
-    for e in expenses:
-        if not e.paid_from_pool and e.paid_by_user_id is not None:
-            financial_user_ids.add(e.paid_by_user_id)
-        for s in e.shares:
-            financial_user_ids.add(s.user_id)
-
-    financial_users = db.query(models.User).filter(models.User.id.in_(financial_user_ids)).order_by(models.User.id).all()
-
-    balances = {
-        u.id: {
-            "user": u, 
-            "contributed": Decimal("0"), 
-            "paid_by_self": Decimal("0"), 
-            "share_costs": Decimal("0"), 
-            "is_former": u.id not in active_user_ids or u.is_deleted, 
-            "is_deleted": u.is_deleted
-        }
-        for u in financial_users
-    }
-
-    total_contributions = total_pool_expense = total_expenses = Decimal("0")
-
-    for c in contributions:
-        total_contributions += c.amount
-        balances[c.user_id]["contributed"] += c.amount
-
-    for e in expenses:
-        total_expenses += e.amount
-        if e.paid_from_pool:
-            total_pool_expense += e.amount
-        elif e.paid_by_user_id is not None:
-            balances[e.paid_by_user_id]["paid_by_self"] += e.amount
-
-        for share in e.shares:
-            balances[share.user_id]["share_costs"] += share.amount
-
-    participants = [
-        schemas.ParticipantBalance(
-            user=d["user"],
-            contributed=d["contributed"],
-            paid_by_self=d["paid_by_self"],
-            share_costs=d["share_costs"],
-            net=d["contributed"] + d["paid_by_self"] - d["share_costs"],
-            is_former=d["is_former"],
-            is_deleted=d["is_deleted"]
-        )
-        for d in balances.values()
-    ]
-
-    return schemas.BudgetOverviewResponse(
-        bank_balance=total_contributions - total_pool_expense,
-        total_contributions=total_contributions,
-        total_expenses=total_expenses,
-        participants=participants
-    )
 
 
 def _compute_settlement(balances: list[schemas.ParticipantBalance], bank_balance: Decimal, finance_version: int) -> schemas.SettlementResponse:
@@ -357,7 +281,7 @@ def get_budget_overview(
     db: Session = Depends(get_db),
     trip: models.Trip = Depends(get_accessible_trip),
 ):
-    return _compute_balances(db, trip)
+    return compute_balances(db, trip)
 
 
 @router.get("/settlement", response_model=schemas.SettlementResponse)
@@ -371,7 +295,7 @@ def get_settlement(
 ):
     lock_trip(db, trip)
     ensure_trip_access(db, trip, current_user)
-    overview = _compute_balances(db, trip)
+    overview = compute_balances(db, trip)
     return _compute_settlement(overview.participants, overview.bank_balance, trip.finance_version)
 
 

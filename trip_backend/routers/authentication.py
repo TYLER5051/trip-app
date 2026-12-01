@@ -28,9 +28,12 @@ def register_user(request: Request, user: schemas.UserCreate, db: Session = Depe
 @router.post("/login")
 @limiter.limit("10/minute")
 def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(models.User).filter(models.User.username == form_data.username).first()
+    user = db.query(models.User).filter(
+        models.User.username == form_data.username,
+        models.User.is_deleted.is_(False)
+    ).first()
 
-    if user is None or not auth.verify_password(form_data.password, user.hashed_password):
+    if user is None or not user.hashed_password or not auth.verify_password(form_data.password, user.hashed_password):
         auth.pwd_context.verify(form_data.password, PASSWORD_FOR_TIMING)
         raise HTTPException(status_code=401, detail="Неправильний логін або пароль")
 

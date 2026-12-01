@@ -247,6 +247,13 @@ def test_delete_account_nullifies_actor(client, auth_headers):
     assert r.status_code == 200, r.text
 
     joined = next(a for a in feed(client, u1)["items"] if a["action"] == "participant_joined")
-    assert joined["actor"] is None
+    # актор збережений як посилання на анонімізованого користувача (не NULL)
+    assert joined["actor"]["id"] == org_id
+    assert joined["actor"]["username"].startswith("deleted_")
     assert joined["details"] == {"username": "org_feed"}
-    assert all(a["actor"] is None or a["actor"]["id"] != org_id for a in feed(client, u1)["items"])
+    assert all(
+        a["actor"] is None
+        or a["actor"]["id"] != org_id
+        or a["actor"]["username"].startswith("deleted_")
+        for a in feed(client, u1)["items"]
+    )

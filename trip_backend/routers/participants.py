@@ -4,7 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import delete, func, select, or_
 from database import get_db
-from deps import get_current_user, user_is_member, get_owned_trip, ensure_active_trip
+from deps import get_current_user, user_is_member, get_owned_trip, ensure_active_trip, lock_user
 from rate_limit import limiter
 from activity_log import log_activity
 from finance import lock_trip, bump_finance_version, has_financial_history
@@ -93,6 +93,8 @@ def join_by_invite_token(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    current_user = lock_user(db, current_user)
+
     trip = db.query(models.Trip).filter(models.Trip.invite_token == token).first()
     if trip is None or (trip.invite_expires_at is not None and trip.invite_expires_at < datetime.now(timezone.utc)):
         raise HTTPException(status_code=404, detail="Інвайт-токен недійсний")
@@ -120,7 +122,7 @@ def join_by_invite_token(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Ви вже є учасником цієї поїздки")
-    
+
     return {
         "message": "Ви приєдналися до поїздки",
         "trip_id": trip.id,
