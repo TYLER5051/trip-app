@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, ConfigDict, model_validator, field_validator
-from typing import List, Optional
+from typing import List, Optional, Literal
 from decimal import Decimal
+from uuid import UUID
 import datetime
 import json
 
@@ -68,7 +69,7 @@ class ItemBase(BaseModel):
     note: Optional[str] = Field(default=None, max_length=200)
     is_critical: bool = False
     model_config = ConfigDict(str_strip_whitespace=True)
-    
+
 class ItemCreate(ItemBase):
     trip_id: int
     category_id: int
@@ -156,7 +157,7 @@ class TripListResponse(BaseModel):
     items: List[TripSummaryResponse]
     total: int
     limit: int
-    offset: int 
+    offset: int
 
 class TripShortResponse(BaseModel):
     id: int
@@ -213,7 +214,7 @@ class ActivityResponse(BaseModel):
             except (json.JSONDecodeError, TypeError):
                 return None
         return d
-    
+
 class ActivityListResponse(BaseModel):
     items: List[ActivityResponse]
     total: int
@@ -263,7 +264,7 @@ class ExpenseCreate(BaseModel):
         if self.paid_from_pool is False and self.paid_by_user_id is None:
             raise ValueError("Для особистої оплати потрібно вказати платника")
         return self
-    
+
 class ExpenseUpdate(BaseModel):
     name: Optional[str] = Field(min_length=2, max_length=100, default=None)
     amount: Optional[Decimal] = Field(gt=0, max_digits=12, decimal_places=2, default=None)
@@ -271,7 +272,7 @@ class ExpenseUpdate(BaseModel):
     paid_by_user_id: Optional[int] = None
     shares: Optional[list[ExpenseShareRequest]] = Field(min_length=1, default=None)
     note: Optional[str] = Field(default=None, max_length=200)
-    
+
     @model_validator(mode="after")
     def check_model(self):
         if self.shares is not None:
@@ -308,6 +309,9 @@ class ParticipantBalance(BaseModel):
     contributed: Decimal
     paid_by_self: Decimal
     share_costs: Decimal
+    bank_payouts: Decimal = Decimal("0")
+    repayments_sent: Decimal = Decimal("0")
+    repayments_received: Decimal = Decimal("0")
     is_former: bool
     is_deleted: bool
     net: Decimal
@@ -316,6 +320,7 @@ class BudgetOverviewResponse(BaseModel):
     bank_balance: Decimal
     total_contributions: Decimal
     total_expenses: Decimal
+    total_bank_payouts: Decimal = Decimal("0")
     participants: list[ParticipantBalance]
 
 class SettlementTransfer(BaseModel):
@@ -333,11 +338,47 @@ class BankPayout(BaseModel):
     is_former: bool
     is_deleted: bool
 
+class SettlementCreate(BaseModel):
+    type: Literal["bank_payout", "repayment"]
+    from_user_id: int | None = Field(default=None)
+    to_user_id: int
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    expected_finance_version: int = Field(ge=1)
+    idempotency_key: UUID
+
+    @model_validator(mode="after")
+    def validate_transaction(self):
+        if self.type == "bank_payout":
+            if self.from_user_id is not None:
+                raise ValueError("Для виплати з банку не потрібно вказувати відправника")
+        elif self.type == "repayment":
+            if self.from_user_id is None:
+                raise ValueError("Для погашення боргу потрібно вказати відправника")
+            elif self.from_user_id == self.to_user_id:
+                raise ValueError("Відправник та отримувач не можуть збігатися")
+        return self
+
 class SettlementResponse(BaseModel):
     bank_balance: Decimal
     finance_version: int
     transfers: list[SettlementTransfer]
     bank_payouts: list[BankPayout]
+
+class TransactionReversalCreate(BaseModel):
+    expected_finance_version: int = Field(ge=1)
+
+class FinancialTransactionResponse(BaseModel):
+    id: int
+    trip_id: int
+    type: Literal["repayment", "bank_payout", "reversal"]
+    from_user: UserResponse | None
+    to_user: UserResponse | None
+    amount: Decimal
+    created_by: UserResponse
+    created_at: datetime.datetime
+    reversal_of_id: int | None
+    is_reversed: bool = False
+    model_config = ConfigDict(from_attributes=True)
 
 class AccountStatusTrip(BaseModel):
     title: str = Field(min_length=3, max_length=100)

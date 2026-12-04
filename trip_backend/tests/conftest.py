@@ -14,7 +14,7 @@
   працюють без TestClient через фікстуру db_session.
 
 Структура тестів — доменні підпакети (auth/, trips/, items/, categories/,
-budget/, models/, activity/, perf/), див. tests/README.md
+budget/, database/, activity/, perf/), див. tests/README.md
 """
 import os
 import sys

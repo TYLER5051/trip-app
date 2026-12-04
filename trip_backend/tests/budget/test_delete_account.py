@@ -11,8 +11,6 @@
     або видаляється каскадом;
   - PATCH і DELETE фінзаписів за участю колишніх/видалених учасників блокуються.
 """
-import json
-
 from tests.budget.helpers import (
     create_trip,
     join_trip,
@@ -25,15 +23,11 @@ from tests.budget.helpers import (
     settlement,
     trip_detail,
     dec,
+    transactions,
+    confirm,
+    delete_account,
+    make_two_user_trip,
 )
-
-
-def delete_account(client, headers, password="password123"):
-    return client.request(
-        "DELETE", "/users/me",
-        content=json.dumps({"current_password": password}),
-        headers={**headers, "Content-Type": "application/json"},
-    )
 
 
 def test_delete_account_preserves_and_anonymizes_contribution(client, auth_headers):
@@ -207,3 +201,37 @@ def test_edit_expense_with_deleted_user_share_blocked(client, auth_headers):
     # за участю колишніх/видалених учасників)
     r = client.delete(f"/trips/{trip['id']}/budget/expenses/{e['id']}", headers=org)
     assert r.status_code == 400
+
+
+def test_soft_delete_after_settlements(client, auth_headers):
+    """Після повного розрахунку soft delete зберігає транзакції, а юзер анонімізується."""
+    org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_sd", "user_sd")
+    add_contribution(client, trip["id"], "100.00", org)
+    add_contribution(client, trip["id"], "100.00", user)
+    add_expense(client, trip["id"], org, "Обід", "100.00",
+                [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
+
+    # повне врегулювання: банк роздається обом учасникам
+    st = settlement(client, trip["id"], org)
+    assert dec(st["bank_balance"]) == dec("100.00")
+    for uid_ in (uid, oid):
+        r = confirm(client, trip["id"], org, "bank_payout", None, uid_, "50.00", st["finance_version"])
+        assert r.status_code == 200, r.text
+        st = settlement(client, trip["id"], org)
+
+    assert delete_account(client, user).status_code == 200
+
+    # транзакції розрахунку збережені, отримувач анонімізований
+    tx = transactions(client, trip["id"], org)
+    payouts = [t for t in tx if t["type"] == "bank_payout"]
+    assert len(payouts) == 2
+    to_user = next(t for t in payouts if t["to_user"]["id"] == uid)
+    assert to_user["to_user"]["username"].startswith("deleted_")
+
+    ov = overview(client, trip["id"], org)
+    part = next(p for p in ov["participants"] if p["user"]["id"] == uid)
+    assert part["is_deleted"] is True
+    assert dec(part["net"]) == dec("0.00")
+
+    # видалений користувач більше не може автентифікуватися
+    assert client.get("/users/me", headers=user).status_code == 401

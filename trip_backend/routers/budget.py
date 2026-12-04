@@ -16,7 +16,7 @@ router = APIRouter(prefix="/trips/{trip_id}/budget")
 
 
 def _bank_for_trip(db: Session, trip_id: int) -> Decimal:
-    """Поточний залишок спільного банку: внески мінус оплати з банку."""
+    """Поточний залишок банку: внески мінус оплати з банку та нескaсовані виплати."""
     contributions = (
         db.query(func.coalesce(func.sum(models.Contribution.amount), Decimal("0")))
         .filter(models.Contribution.trip_id == trip_id)
@@ -27,7 +27,26 @@ def _bank_for_trip(db: Session, trip_id: int) -> Decimal:
         .filter(models.Expense.trip_id == trip_id, models.Expense.paid_from_pool.is_(True))
         .scalar()
     )
-    return contributions - pool_expenses
+
+    reversed_ids = (
+        db.query(models.FinancialTransaction.reversal_of_id)
+        .filter(
+            models.FinancialTransaction.trip_id == trip_id,
+            models.FinancialTransaction.type == "reversal"
+        )
+    )
+
+    bank_payouts = (
+        db.query(func.coalesce(func.sum(models.FinancialTransaction.amount), Decimal("0")))
+        .filter(
+            models.FinancialTransaction.trip_id == trip_id,
+            models.FinancialTransaction.type == "bank_payout",
+            models.FinancialTransaction.id.not_in(reversed_ids)
+        )
+        .scalar()
+    )
+
+    return contributions - pool_expenses - bank_payouts
 
 
 def _check_bank_after(
@@ -148,12 +167,12 @@ def _compute_settlement(balances: list[schemas.ParticipantBalance], bank_balance
 
         transfers.append(
             schemas.SettlementTransfer(
-                from_user=debtor["user"], 
-                to_user=creditor["user"], 
-                from_is_former=debtor["is_former"], 
-                from_is_deleted=debtor["is_deleted"], 
-                to_is_former=creditor["is_former"], 
-                to_is_deleted=creditor["is_deleted"], 
+                from_user=debtor["user"],
+                to_user=creditor["user"],
+                from_is_former=debtor["is_former"],
+                from_is_deleted=debtor["is_deleted"],
+                to_is_former=creditor["is_former"],
+                to_is_deleted=creditor["is_deleted"],
                 amount=amount
             )
         )
@@ -190,6 +209,50 @@ def _ensure_expense_editable(
     has_inactive_share = any(not _is_active_financial_user(trip, s.user_id) for s in expense.shares)
     if has_inactive_payer or has_inactive_share:
         raise HTTPException(status_code=400, detail="Не можна змінювати витрату за участю колишніх або видалених користувачів")
+
+def _get_idempotent_transaction(
+    db: Session,
+    trip_id: int,
+    payload: schemas.SettlementCreate
+) -> models.FinancialTransaction | None:
+    transaction = db.query(models.FinancialTransaction).filter(
+        models.FinancialTransaction.trip_id == trip_id,
+        models.FinancialTransaction.idempotency_key == payload.idempotency_key
+    ).first()
+
+    if not transaction:
+        return None
+    elif all((
+        transaction.type == payload.type,
+        transaction.from_user_id == payload.from_user_id,
+        transaction.to_user_id == payload.to_user_id,
+        transaction.amount == payload.amount
+    )):
+        return transaction
+    else:
+        raise HTTPException(status_code=409, detail="Ключ ідемпотентності вже використано з іншими параметрами платежу")
+
+def _validate_settlement(
+    settlement: schemas.SettlementResponse,
+    payload: schemas.SettlementCreate
+) -> None:
+    if payload.type == "bank_payout":
+        for p in settlement.bank_payouts:
+            if p.user.id == payload.to_user_id:
+                if payload.amount > p.amount:
+                    raise HTTPException(status_code=400, detail="Сума платежу перевищує рекомендовану суму")
+                elif payload.amount > settlement.bank_balance:
+                    raise HTTPException(status_code=400, detail="Недостатньо коштів у спільному банку")
+                return
+
+    elif payload.type == "repayment":
+        for t in settlement.transfers:
+            if t.from_user.id == payload.from_user_id and t.to_user.id == payload.to_user_id:
+                if t.amount < payload.amount:
+                    raise HTTPException(status_code=400, detail="Сума платежу перевищує рекомендовану суму")
+                return
+
+    raise HTTPException(status_code=409, detail="Рекомендований розрахунок більше не актуальний")
 
 def _can_manage(current_user: models.User, trip: models.Trip, obj) -> bool:
     """Редагувати/видаляти запис може його автор або організатор поїздки."""
@@ -298,6 +361,157 @@ def get_settlement(
     overview = compute_balances(db, trip)
     return _compute_settlement(overview.participants, overview.bank_balance, trip.finance_version)
 
+@router.get("/transactions", response_model=list[schemas.FinancialTransactionResponse])
+@limiter.limit("60/minute")
+def get_transactions(
+    request: Request,
+    trip: models.Trip = Depends(get_accessible_trip),
+    db: Session = Depends(get_db)
+):
+    transactions = (
+        db.query(models.FinancialTransaction)
+        .options(
+            selectinload(models.FinancialTransaction.to_user),
+            selectinload(models.FinancialTransaction.from_user),
+            selectinload(models.FinancialTransaction.created_by)
+        )
+        .filter(models.FinancialTransaction.trip_id == trip.id)
+        .order_by(
+            models.FinancialTransaction.created_at.desc(),
+            models.FinancialTransaction.id.desc()
+        )
+        .all()
+    )
+
+    reversed_ids = {t.reversal_of_id for t in transactions if t.reversal_of_id is not None}
+
+    response: list[schemas.FinancialTransactionResponse] = []
+    for t in transactions:
+        transaction_response = schemas.FinancialTransactionResponse.model_validate(t)
+        transaction_response.is_reversed = t.id in reversed_ids
+        response.append(transaction_response)
+
+    return response
+
+@router.post("/settlements", response_model=schemas.FinancialTransactionResponse)
+@limiter.limit("60/minute")
+def confirm_settlement(
+    request: Request,
+    payload: schemas.SettlementCreate,
+    trip: models.Trip = Depends(get_accessible_trip),
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+    if trip.owner_id != current_user.id and payload.to_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Підтверджувати платіж може організатор або отримувач")
+
+    existing_transaction = _get_idempotent_transaction(db, trip.id, payload)
+
+    if existing_transaction:
+        transaction = db.query(models.FinancialTransaction).filter(
+            models.FinancialTransaction.reversal_of_id == existing_transaction.id,
+            models.FinancialTransaction.trip_id == existing_transaction.trip_id,
+            models.FinancialTransaction.type == "reversal"
+        ).first()
+
+        res = schemas.FinancialTransactionResponse.model_validate(existing_transaction)
+        res.is_reversed = transaction is not None
+        return res
+
+    if trip.finance_version != payload.expected_finance_version:
+        raise HTTPException(status_code=409, detail="Фінансові дані змінилися. Оновіть розрахунки")
+
+    overview = compute_balances(db, trip)
+    settlement = _compute_settlement(overview.participants, overview.bank_balance, trip.finance_version)
+
+    _validate_settlement(settlement, payload)
+
+    new_transaction = models.FinancialTransaction(
+        trip_id=trip.id,
+        type=payload.type,
+        from_user_id=payload.from_user_id,
+        to_user_id=payload.to_user_id,
+        amount=payload.amount,
+        created_by_id=current_user.id,
+        idempotency_key=payload.idempotency_key,
+        reversal_of_id=None,
+    )
+
+    try:
+        db.add(new_transaction)
+        db.flush()
+        bump_finance_version(trip)
+        response = schemas.FinancialTransactionResponse.model_validate(new_transaction)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Не вдалося підтвердити розрахунок через конфлікт даних")
+
+    return response
+
+@router.post("/transactions/{transaction_id}/reversal", response_model=schemas.FinancialTransactionResponse)
+@limiter.limit("60/minute")
+def reverse_transaction(
+    request: Request,
+    transaction_id: int,
+    payload: schemas.TransactionReversalCreate,
+    trip: models.Trip = Depends(get_accessible_trip),
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    original_transaction = db.query(models.FinancialTransaction).filter(
+        models.FinancialTransaction.id == transaction_id,
+        models.FinancialTransaction.trip_id == trip.id
+    ).first()
+
+    if not original_transaction:
+        raise HTTPException(status_code=404, detail="Транзакцію не знайдено")
+
+    if current_user.id not in (trip.owner_id, original_transaction.created_by_id):
+        raise HTTPException(status_code=403, detail="Скасовувати транзакцію може тільки організатор поїздки або користувач, який підтвердив оригінальний розрахунок")
+
+    if original_transaction.type == "reversal":
+        raise HTTPException(status_code=400, detail="Не можна скасувати операцію скасування")
+
+    reversal_transaction = db.query(models.FinancialTransaction).filter(
+        models.FinancialTransaction.trip_id == trip.id,
+        models.FinancialTransaction.reversal_of_id == original_transaction.id,
+        models.FinancialTransaction.type == "reversal"
+    ).first()
+
+    if reversal_transaction:
+        return schemas.FinancialTransactionResponse.model_validate(reversal_transaction)
+
+    if trip.finance_version != payload.expected_finance_version:
+        raise HTTPException(status_code=409, detail="Фінансові дані змінилися. Оновіть розрахунки")
+
+    new_reversal = models.FinancialTransaction(
+        trip_id=trip.id,
+        type="reversal",
+        from_user_id=None,
+        to_user_id=None,
+        amount=original_transaction.amount,
+        created_by_id=current_user.id,
+        reversal_of_id=original_transaction.id,
+        idempotency_key=None
+    )
+
+    try:
+        db.add(new_reversal)
+        db.flush()
+        bump_finance_version(trip)
+        response = schemas.FinancialTransactionResponse.model_validate(new_reversal)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Не вдалося скасувати розрахунок через конфлікт даних")
+
+    return response
 
 @router.post("/contributions", response_model=schemas.ContributionResponse)
 @limiter.limit("60/minute")
@@ -329,7 +543,7 @@ def create_contribution(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Дані змінилися, спробуйте ще раз")
-    
+
     db.refresh(contribution)
     return contribution
 

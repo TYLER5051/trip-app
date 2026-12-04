@@ -6,7 +6,7 @@ from database import get_db
 from deps import get_current_user, lock_user
 from rate_limit import limiter
 from datetime import datetime, timezone
-from finance import lock_trip, bump_finance_version, compute_balances
+from finance import lock_trip, bump_finance_version, compute_balances, has_other_financial_history, has_other_active_participants
 import auth, models, schemas
 import secrets
 
@@ -19,69 +19,6 @@ def _anonymize_user(user: models.User) -> None:
     user.is_deleted = True
     user.deleted_at = datetime.now(timezone.utc)
     user.token_version += 1
-
-def _has_other_active_participants(trip: models.Trip) -> bool:
-    return any(u.id != trip.owner_id for u in trip.participants if not u.is_deleted)
-
-def _has_other_financial_history(
-    db: Session,
-    trip: models.Trip
-) -> bool:
-    has_contribution = (
-        db.query(models.Contribution)
-        .filter(
-            models.Contribution.trip_id == trip.id,
-            models.Contribution.user_id != trip.owner_id
-        )
-        .first()
-        is not None
-    )
-
-    has_expense = (
-        db.query(models.Expense)
-        .filter(
-            models.Expense.trip_id == trip.id,
-            models.Expense.paid_by_user_id != trip.owner_id,
-            models.Expense.paid_from_pool.is_(False)
-        )
-        .first()
-        is not None
-    )
-
-    has_share = (
-        db.query(models.ExpenseShare)
-        .join(
-            models.Expense,
-            models.Expense.id == models.ExpenseShare.expense_id
-        )
-        .filter(
-            models.ExpenseShare.user_id != trip.owner_id,
-            models.Expense.trip_id == trip.id
-        )
-        .first()
-        is not None
-    )
-
-    has_transaction = (
-        db.query(models.FinancialTransaction)
-        .filter(
-            models.FinancialTransaction.trip_id == trip.id,
-            or_(
-                and_(
-                models.FinancialTransaction.from_user_id != trip.owner_id,
-                models.FinancialTransaction.from_user_id.is_not(None)
-                ),
-                and_(
-                    models.FinancialTransaction.to_user_id != trip.owner_id,
-                    models.FinancialTransaction.to_user_id.is_not(None)
-                )
-            )
-        )
-        .first()
-        is not None
-    )
-
-    return has_contribution or has_expense or has_share or has_transaction
 
 def _get_affected_trip_ids(
     db: Session,
@@ -203,12 +140,12 @@ def get_account_stats(
 
     for trip in trips:
         if current_user.id == trip.owner_id:
-            if _has_other_active_participants(trip):
+            if has_other_active_participants(trip):
                 trips_requiring_transfer.append(schemas.AccountStatusTrip(
                     title=trip.title,
                     trip_id=trip.id
                 ))
-            elif _has_other_financial_history(db, trip):
+            elif has_other_financial_history(db, trip):
                 trips_to_archive.append(schemas.AccountStatusTrip(
                     title=trip.title,
                     trip_id=trip.id
@@ -317,12 +254,12 @@ def delete_account(
     owned_trips = [t for t in affected_trips if t.owner_id == current_user.id]
 
     for t in owned_trips:
-        if _has_other_active_participants(t):
+        if has_other_active_participants(t):
             raise HTTPException(status_code=409, detail="Спочатку передайте права організатора")
     try:
         for t in affected_trips:
             if t.owner_id == current_user.id:
-                if _has_other_financial_history(db, t):
+                if has_other_financial_history(db, t):
                     t.is_archived = True
                     bump_finance_version(t)
                 else:

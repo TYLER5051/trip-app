@@ -4,11 +4,11 @@ from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone, timedelta
 from database import get_db
-from deps import get_current_user, get_accessible_trip, get_owned_trip, user_is_member, ensure_active_trip, lock_user, _ITEM_LOAD_OPTIONS
+from deps import get_current_user, get_accessible_trip, get_owned_trip, user_is_member, ensure_active_trip, lock_user, ensure_trip_access, _ITEM_LOAD_OPTIONS
 from rate_limit import limiter
 from typing import List, Optional
 from activity_log import log_activity
-from finance import bump_finance_version
+from finance import bump_finance_version, lock_trip, has_other_financial_history, has_other_active_participants
 import models, schemas
 import secrets
 
@@ -565,9 +565,26 @@ def delete_trip(
     request: Request,
     trip_id: int,
     db: Session = Depends(get_db),
-    trip: models.Trip = Depends(get_owned_trip)
+    trip: models.Trip = Depends(get_owned_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
-    db.delete(trip)
-    db.commit()
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор може видалити поїздку")
+
+    if has_other_active_participants(trip):
+        raise HTTPException(status_code=409, detail="Неможливо видалити поїздку, поки в ній є інші учасники")
+
+    if has_other_financial_history(db, trip):
+        raise HTTPException(status_code=409, detail="Неможливо видалити поїздку з фінансовою історією інших учасників. Архівуйте поїздку")
+
+    try:
+        db.delete(trip)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Не вдалося видалити поїздку через конфлікт даних")
 
     return {"message": "Поїздку успішно видалено"}

@@ -520,7 +520,7 @@ def test_delete_reversal_then_original_ok(db_session):
 
 
 def test_delete_all_transactions_in_one_statement_ok(db_session):
-    """M3: один DELETE усієї таблиці працює навіть із self-referencing FK (reversals)."""
+    """Один DELETE усієї таблиці працює навіть із self-referencing FK (reversals)."""
     org = make_user(db_session, "org_m3")
     alice = make_user(db_session, "alice_m3")
     trip = make_trip(db_session, org)
