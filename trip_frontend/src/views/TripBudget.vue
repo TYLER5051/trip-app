@@ -3,6 +3,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import { formatMoney, toDecimalString } from '../utils/money'
+import { deletedAccountLabel, isDeletedUsername } from '../utils/userDisplay'
 import TripExpenseForm from './TripExpenseForm.vue'
 import TripSettlement from './TripSettlement.vue'
 import TripTransactions from './TripTransactions.vue'
@@ -13,10 +14,11 @@ const props = defineProps({
   members: { type: Array, required: true },
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, required: false, default: null },
-  isArchived: { type: Boolean, default: false }
+  isArchived: { type: Boolean, default: false },
+  membershipVersion: { type: Number, default: 0 }
 })
 
-const emit = defineEmits(['changed'])
+const emit = defineEmits(['changed', 'access-changed'])
 
 const LIMIT = 100
 const isLoading = ref(true)
@@ -39,6 +41,9 @@ const editingExpense = ref(null)
 const showSettlementModal = ref(false)
 const settlement = ref(null)
 const transactions = ref([])
+const transactionNumbers = computed(() => new Map(
+  transactions.value.map((tx, index, history) => [tx.id, history.length - index]),
+))
 const isRefreshingFinance = ref(false)
 const isWritingSettlement = ref(false)
 const financeMessage = ref('')
@@ -80,15 +85,17 @@ const balanceGroups = computed(() => {
 })
 const statusOf = (user) => {
   const balance = balancesByUser.value.get(user?.id)
-  if (!user || balance?.is_deleted || user.username?.startsWith('deleted_')) return 'deleted'
+  if (!user || balance?.is_deleted || isDeletedUsername(user.username)) return 'deleted'
   return balance?.is_former ? 'former' : 'active'
 }
 const activeMembers = computed(() => props.members.filter(user => statusOf(user) === 'active'))
 const isActiveMember = (user) => activeMembers.value.some(member => member.id === user?.id)
 const isCrudBusy = computed(() => isSavingContribution.value || isSavingExpense.value || isDeleting.value)
 const financeBusy = computed(() => isRefreshingFinance.value || isWritingSettlement.value || isCrudBusy.value)
-const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value)
-const crudDisabled = computed(() => props.isArchived || !overview.value || financeUnavailable.value || financeBusy.value || !!pending.value)
+const syncedMembershipVersion = ref(props.membershipVersion)
+const membershipChanged = computed(() => syncedMembershipVersion.value !== props.membershipVersion)
+const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value || membershipChanged.value)
+const crudDisabled = computed(() => props.isArchived || !overview.value || financeUnavailable.value || actionsBusy.value || !!pending.value)
 const canManageContribution = (c) =>
   props.currentUserId === props.ownerId || props.currentUserId === c.user?.id
 
@@ -104,13 +111,28 @@ function formatDate(iso) {
 }
 
 function usernameOf(user) {
-  return statusOf(user) === 'deleted' ? 'Видалений акаунт' : user.username
+  return statusOf(user) === 'deleted' ? deletedAccountLabel(user?.id) : user.username
 }
 
 const userLabel = user => `${usernameOf(user)}${statusOf(user) === 'former' ? ' (колишній учасник)' : ''}`
+const calculationLabel = id => {
+  const number = transactionNumbers.value.get(id)
+  return number == null ? 'розрахунку' : `розрахунку №${number}`
+}
+function canRetryWithOwner(operation, ownerId, records) {
+  if (operation.kind === 'settlement') return ownerId === props.currentUserId || operation.payload.to_user_id === props.currentUserId
+  const original = records.find(tx => tx.id === operation.id)
+  return !!original && (ownerId === props.currentUserId || original.created_by?.id === props.currentUserId)
+}
+
+const retryUnavailable = computed(() => {
+  if (!pending.value) return false
+  if (pending.value.kind === 'reversal' && historyUnavailable.value) return false
+  return !canRetryWithOwner(pending.value, props.ownerId, transactions.value)
+})
 const pendingDetails = computed(() => {
   if (!pending.value || isWritingSettlement.value) return null
-  if (pending.value.kind === 'reversal') return { label: `скасування розрахунку №${pending.value.id}` }
+  if (pending.value.kind === 'reversal') return { label: `скасування ${calculationLabel(pending.value.id)}` }
   const { from_user_id, to_user_id, amount, type } = pending.value.payload
   const labelForId = id => {
     const user = balancesByUser.value.get(id)?.user
@@ -183,13 +205,22 @@ async function refreshFinance({ records = false, notice = '' } = {}) {
   }
 }
 
+watch([membershipChanged, financeBusy, isLoadingMore], ([changed, busy, loadingMore]) => {
+  if (!changed || busy || loadingMore) return
+  syncedMembershipVersion.value = props.membershipVersion
+  contributionModal.value = null
+  showExpenseForm.value = false
+  editingExpense.value = null
+  void refreshFinance({ records: true })
+})
+
 async function loadBudget() {
   await refreshFinance({ records: true })
   isLoading.value = false
 }
 
 const loadMore = async () => {
-  if (isLoadingMore.value || financeBusy.value) return
+  if (actionsBusy.value) return
   isLoadingMore.value = true
   try {
     await fetchList(false)
@@ -338,7 +369,7 @@ const deleteExpense = async (record) => {
 }
 
 const openSettlement = async () => {
-  if (financeBusy.value || isLoadingMore.value) return
+  if (actionsBusy.value) return
   showSettlementModal.value = true
   await refreshFinance()
 }
@@ -371,6 +402,7 @@ async function sendFinanceOperation(operation) {
       await refreshFinance({ records: true, notice: 'Фінансові дані змінилися. Перевірте оновлені дані перед новим підтвердженням.' })
     } else {
       toast.error(error.message)
+      if (error.status === 403 || error.status === 404) emit('access-changed')
       if ([400, 403, 404].includes(error.status)) await refreshFinance({ records: true })
     }
     return
@@ -385,7 +417,7 @@ async function sendFinanceOperation(operation) {
 }
 
 async function runFinanceOperation(operation) {
-  if (financeBusy.value || isLoadingMore.value || (pending.value && pending.value !== operation)) return
+  if (actionsBusy.value || (pending.value && pending.value !== operation)) return
   isWritingSettlement.value = true
   setPending(operation)
   try {
@@ -401,17 +433,42 @@ function confirmSettlement(payload) {
   return runFinanceOperation({ kind: 'settlement', payload: { ...payload, idempotency_key: newIdempotencyKey() } })
 }
 
-function retryFinanceOperation() {
-  if (pending.value) return runFinanceOperation(pending.value)
+async function retryFinanceOperation() {
+  const operation = pending.value
+  if (!operation || actionsBusy.value || retryUnavailable.value) return
+  isWritingSettlement.value = true
+  try {
+    const trip = await api.get(`/trips/${props.tripId}`)
+    const records = operation.kind === 'reversal' ? await api.get(`${budgetUrl()}/transactions`) : []
+    const ownerId = trip.owner?.id
+    if (ownerId !== props.ownerId) emit('access-changed')
+    if (!canRetryWithOwner(operation, ownerId, records)) {
+      toast.error('Повтор цього запиту недоступний із поточними правами або розрахунок не знайдено.')
+      await refreshFinance({ records: true })
+      return
+    }
+    await sendFinanceOperation(operation)
+  } catch (error) {
+    toast.error(error.message)
+    if (error.status === 403 || error.status === 404) emit('access-changed')
+  } finally {
+    isWritingSettlement.value = false
+  }
+}
+
+function dismissUnavailableRetry() {
+  if (!pending.value || actionsBusy.value || !retryUnavailable.value) return
+  setPending(null)
 }
 
 async function reverseTransaction(tx) {
-  if (financeBusy.value || isLoadingMore.value || pending.value || tx.is_reversed || tx.type === 'reversal' ||
+  if (actionsBusy.value || pending.value || tx.is_reversed || tx.type === 'reversal' ||
     (props.currentUserId !== props.ownerId && props.currentUserId !== tx.created_by?.id)) return
   isWritingSettlement.value = true
   try {
     const snapshot = await api.get(`${budgetUrl()}/settlement`)
-    if (!confirm(`Скасувати розрахунок №${tx.id} на ${formatMoney(tx.amount)}?`)) return
+    const number = transactionNumbers.value.get(tx.id)
+    if (!confirm(`Скасувати розрахунок${number == null ? '' : ` №${number}`} на ${formatMoney(tx.amount)}?`)) return
     const operation = { kind: 'reversal', id: tx.id, payload: { expected_finance_version: snapshot.finance_version } }
     setPending(operation)
     await sendFinanceOperation(operation)
@@ -436,8 +493,12 @@ onMounted(loadBudget)
       </div>
       <div v-if="pending && !showSettlementModal" class="finance-notice" role="status">
         <span>{{ isWritingSettlement ? 'Надсилаємо запит…' : `Результат запиту невідомий: ${pendingDetails?.label}.` }}</span>
-        <button v-if="pending.kind === 'settlement'" type="button" class="btn-cancel" :disabled="actionsBusy" @click="openSettlement">Переглянути запит</button>
-        <button v-else type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryFinanceOperation">Повторити скасування №{{ pending.id }}</button>
+        <template v-if="retryUnavailable">
+          <span>Повтор недоступний із поточними правами або розрахунок не знайдено. Перевірте фінансову історію.</span>
+          <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="dismissUnavailableRetry">Закрити запит без повтору</button>
+        </template>
+        <button v-else-if="pending.kind === 'settlement'" type="button" class="btn-cancel" :disabled="actionsBusy" @click="openSettlement">Переглянути запит</button>
+        <button v-else type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryFinanceOperation">Повторити скасування {{ calculationLabel(pending.id) }}</button>
       </div>
       <div v-if="overview" class="overview-grid">
         <div class="overview-item">
@@ -472,7 +533,7 @@ onMounted(loadBudget)
           <h5>{{ group.title }}</h5>
           <ul class="balances-list">
             <li v-for="p in group.people" :key="p.user.id" class="balance-row">
-              <UserAvatar :username="usernameOf(p.user)" :color="p.user.avatar_color" :size="24" />
+              <UserAvatar :username="p.user.username" :color="p.user.avatar_color" :size="24" :is-deleted="p.is_deleted" />
               <span class="balance-name">{{ usernameOf(p.user) }}</span>
               <span class="balance-sub">
                 внески {{ formatMoney(p.contributed) }} · оплати {{ formatMoney(p.paid_by_self) }} · частки {{ formatMoney(p.share_costs) }}
@@ -492,7 +553,7 @@ onMounted(loadBudget)
           <p v-if="contributions.length === 0" class="entries-empty">Поки що немає внесків.</p>
           <ul v-else class="entry-list">
             <li v-for="c in contributions" :key="'c' + c.id" class="entry-row">
-              <UserAvatar :username="usernameOf(c.user)" :color="c.user?.avatar_color" :size="28" />
+              <UserAvatar :username="c.user?.username" :color="c.user?.avatar_color" :size="28" :is-deleted="statusOf(c.user) === 'deleted'" />
               <div class="entry-main">
                 <div class="entry-title">
                   <strong>{{ userLabel(c.user) }}</strong>
@@ -516,7 +577,7 @@ onMounted(loadBudget)
           <p v-if="expenses.length === 0" class="entries-empty">Поки що немає витрат.</p>
           <ul v-else class="entry-list">
             <li v-for="e in expenses" :key="'e' + e.id" class="entry-row">
-              <UserAvatar :username="usernameOf(e.created_by)" :color="e.created_by?.avatar_color" :size="28" />
+              <UserAvatar :username="e.created_by?.username" :color="e.created_by?.avatar_color" :size="28" :is-deleted="statusOf(e.created_by) === 'deleted'" />
               <div class="entry-main">
                 <div class="entry-title">
                   <strong>{{ e.name }}</strong>
@@ -526,6 +587,7 @@ onMounted(loadBudget)
                   <span class="entry-badge" :class="e.paid_from_pool ? 'pool' : 'personal'">
                     {{ e.paid_from_pool ? 'з банку' : `оплатив ${userLabel(e.paid_by_user)}` }}
                   </span>
+                  <span v-if="e.created_by && statusOf(e.created_by) === 'deleted'">Автор: {{ usernameOf(e.created_by) }}</span>
                   <span v-if="e.note">{{ e.note }}</span>
                   <span class="entry-date">{{ formatDate(e.created_at) }}</span>
                 </div>
@@ -550,6 +612,7 @@ onMounted(loadBudget)
 
       <TripTransactions
         :transactions="transactions"
+        :transaction-numbers="transactionNumbers"
         :user-label="userLabel"
         :owner-id="ownerId"
         :current-user-id="currentUserId"
@@ -606,9 +669,11 @@ onMounted(loadBudget)
         :message="financeMessage"
         :pending="pendingDetails"
         :blocked="!!pending"
+        :retry-unavailable="retryUnavailable"
         @close="showSettlementModal = false"
         @confirm="confirmSettlement"
         @retry="retryFinanceOperation"
+        @dismiss-retry="dismissUnavailableRetry"
         @refresh="refreshFinance({ records: true })"
       />
     </template>

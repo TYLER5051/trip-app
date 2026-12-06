@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
+import { displayUsername } from '../utils/userDisplay'
 
 const props = defineProps({
   trip: { type: Object, required: true },
@@ -96,6 +97,13 @@ const cancelEditDates = () => {
   isEditingDates.value = false
 }
 
+watch([isOwner, () => props.isArchived], ([owner, archived]) => {
+  if (!owner || archived) {
+    isEditingTitle.value = false
+    cancelEditDates()
+  }
+})
+
 const saveDates = () => {
   emit('change-dates', {
     start_date: dateStart.value || null,
@@ -128,7 +136,7 @@ const saveDates = () => {
         <button class="dates-cancel-btn" @click="cancelEditDates">Скасувати</button>
       </div>
     </div>
-    <p class="owner">Організатор: <strong>{{ trip.owner?.username }}</strong></p>
+    <p class="owner">Організатор: <strong>{{ displayUsername(trip.owner?.username) }}</strong></p>
     
     <div class="actions-bar">
       <!-- Якщо ми НЕ організатор і ЩЕ НЕ учасник: вступити можна лише за інвайт-посиланням -->
@@ -144,7 +152,7 @@ const saveDates = () => {
       
       <!-- Кнопка видалення поїздки для організатора -->
       <button 
-        v-if="isOwner && !isArchived" 
+        v-if="isOwner"
         @click="emit('delete')" 
         class="delete-trip-btn"
       >

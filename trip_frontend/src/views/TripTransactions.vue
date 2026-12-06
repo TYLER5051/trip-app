@@ -4,6 +4,7 @@ import { formatMoney } from '../utils/money'
 
 const props = defineProps({
   transactions: { type: Array, required: true },
+  transactionNumbers: { type: Map, required: true },
   userLabel: { type: Function, required: true },
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, default: null },
@@ -19,7 +20,7 @@ const types = { bank_payout: 'Виплата з банку', repayment: 'Пер�
 
 function routeLabel(tx) {
   const original = tx.type === 'reversal' ? byId.value.get(tx.reversal_of_id) : tx
-  if (!original) return `Розрахунок №${tx.reversal_of_id}`
+  if (!original) return 'Оригінальний розрахунок недоступний'
   const sender = original.type === 'bank_payout' ? 'Спільний банк' : props.userLabel(original.from_user)
   return `${sender} → ${props.userLabel(original.to_user)}`
 }
@@ -40,13 +41,15 @@ function canReverse(tx) {
       <li v-for="tx in transactions" :key="tx.id" class="transaction-row">
         <div class="transaction-main">
           <div class="transaction-title">
-            <strong>{{ types[tx.type] }} №{{ tx.id }}</strong>
+            <strong>{{ types[tx.type] }} №{{ transactionNumbers.get(tx.id) }}</strong>
             <strong class="amount">{{ formatMoney(tx.amount) }}</strong>
             <span v-if="tx.is_reversed" class="reversed">Скасовано</span>
           </div>
           <div>{{ routeLabel(tx) }}</div>
           <div class="meta">
-            <span v-if="tx.type === 'reversal'">Розрахунок №{{ tx.reversal_of_id }} · </span>
+            <span v-if="tx.type === 'reversal' && transactionNumbers.has(tx.reversal_of_id)">
+              Розрахунок №{{ transactionNumbers.get(tx.reversal_of_id) }} ·
+            </span>
             {{ userLabel(tx.created_by) }} · {{ dateFormat.format(new Date(tx.created_at)) }}
           </div>
         </div>

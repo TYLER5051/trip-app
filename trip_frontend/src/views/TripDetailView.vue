@@ -1,8 +1,10 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
+import { formatMoney } from '../utils/money'
+import { displayUsername, isDeletedUsername } from '../utils/userDisplay'
 import TripHeader from './TripHeader.vue'
 import TripParticipants from './TripParticipants.vue'
 import TripItemForm from './TripItemForm.vue'
@@ -15,6 +17,7 @@ const route = useRoute()
 const router = useRouter()
 const tripId = computed(() => route.params.id)
 const historyVersion = ref(0)
+const membershipVersion = ref(0)
 const activeTab = ref('items')
 
 const trip = ref(null)
@@ -253,52 +256,98 @@ const handleCopyItems = async (sourceTripId) => {
   }
 }
 
-// Видалення учасника (ТІЛЬКИ ДЛЯ ОРГАНІЗАТОРА)
-const removeParticipant = async (participantId) => {
-  const participant = trip.value?.participants?.find(p => p.id === participantId)
-  const freedCount = items.value.reduce((sum, item) => {
-    const taken = (item.assignments || []).filter(a => a.user.id === participantId)
-    return sum + taken.reduce((s, a) => s + (a.quantity || 0), 0)
-  }, 0)
+const tripAction = ref(null)
+const isManagingTrip = ref(false)
+const cancelTripActionButton = ref(null)
+const isReviewingBalance = computed(() => ['leave', 'remove'].includes(tripAction.value?.kind))
+const tripActionTitle = computed(() => {
+  const action = tripAction.value
+  if (!action) return ''
+  if (action.kind === 'leave') return 'Вийти з поїздки?'
+  if (action.kind === 'remove') return `Виключити учасника «${action.username}»?`
+  if (action.kind === 'transfer') return `Передати права учаснику «${action.username}»?`
+  return 'Видалити поїздку назавжди?'
+})
+const tripActionLabels = { leave: 'Вийти', remove: 'Виключити', transfer: 'Передати права', delete: 'Видалити' }
 
-  const who = participant ? `«${participant.username}»` : `ID ${participantId}`
-  if (!confirm(`Видалити учасника ${who}? Його взяті речі (${freedCount}) стануть вільними.`)) return
+const canManageTrip = (kind, userId) => {
+  if (currentUserId.value == null || !trip.value) return false
+  const owner = trip.value.owner?.id === currentUserId.value
+  if (kind === 'leave') return !owner && isParticipant.value
+  if (kind === 'delete') return owner
+  return owner && !isArchived.value && trip.value.participants.some(p => p.id === userId && !isDeletedUsername(p.username))
+}
 
+const askTripAction = async (kind, userId = currentUserId.value) => {
+  if (tripAction.value || isManagingTrip.value || !canManageTrip(kind, userId)) return
+  const participant = trip.value.participants.find(p => p.id === userId)
+  const action = {
+    kind, userId, tripId: tripId.value, username: displayUsername(participant?.username),
+    loadingBalance: kind === 'leave' || kind === 'remove', net: null, error: '', offerArchive: false,
+  }
+  tripAction.value = action
+  const selected = tripAction.value
+  void nextTick(() => cancelTripActionButton.value?.focus())
+  if (!selected.loadingBalance) return
   try {
-    await api.delete(`/trips/${tripId.value}/participants/${participantId}`)
-    await fetchTripData()
-    toast.success(freedCount > 0 ? `Речі учасника звільнено: ${freedCount} шт.` : 'Учасника видалено.')
-  } catch (error) {
-    toast.error(error.message)
+    const overview = await api.get(`/trips/${selected.tripId}/budget/overview`)
+    const net = overview.participants.find(p => p.user.id === selected.userId)?.net
+    if (net != null && Number.isFinite(Number(net))) selected.net = Number(net)
+  } catch {
+    selected.net = null
+  } finally {
+    selected.loadingBalance = false
   }
 }
 
-// Передача прав організатора іншому учаснику (ТІЛЬКИ ДЛЯ ОРГАНІЗАТОРА)
-const transferOwnership = async (participantId) => {
-  const participant = trip.value?.participants?.find(p => p.id === participantId)
-  const who = participant ? `«${participant.username}»` : `ID ${participantId}`
-  if (!confirm(`Передати права організатора учаснику ${who}? Ви станете звичайним учасником.`)) return
-
-  try {
-    await api.patch(`/trips/${tripId.value}/transfer-owner`, { new_owner_id: participantId })
-    await fetchTripData()
-    toast.success(`Права організатора передано ${who}`)
-  } catch (error) {
-    toast.error(error.message)
-  }
+const closeTripAction = () => {
+  if (!isManagingTrip.value) tripAction.value = null
 }
 
-// Вихід з поїздки (ДЛЯ УЧАСНИКА)
-const leaveTrip = async () => {
-  if (!confirm('Ти дійсно хочеш вийти з цієї поїздки? Всі твої спаковані речі стануть вільними.')) return
+const syncTripMembership = async () => {
+  const seq = tripSeq.value
+  await fetchTripData()
+  if (seq === tripSeq.value) membershipVersion.value += 1
+}
 
+const confirmTripAction = async () => {
+  const action = tripAction.value
+  if (!action || action.loadingBalance || isManagingTrip.value || !canManageTrip(action.kind, action.userId)) return
+  const url = `/trips/${action.tripId}`
+  const seq = tripSeq.value
+  isManagingTrip.value = true
+  action.error = ''
+  action.offerArchive = false
   try {
-    await api.delete(`/trips/${tripId.value}/leave`)
-
-    // Після успішного виходу кидаємо користувача на головну сторінку
-    router.push('/')
+    let result
+    if (action.kind === 'transfer') result = await api.patch(`${url}/transfer-owner`, { new_owner_id: action.userId })
+    else if (action.kind === 'remove') result = await api.delete(`${url}/participants/${action.userId}`)
+    else result = await api.delete(action.kind === 'leave' ? `${url}/leave` : url)
+    if (seq !== tripSeq.value) return
+    toast.success(action.kind === 'transfer' ? `Права організатора передано: ${action.username}` : result.message)
+    if (action.kind === 'leave' || action.kind === 'delete') {
+      await router.replace({ name: 'Home' })
+    } else {
+      if (action.kind === 'transfer') {
+        trip.value = { ...trip.value, owner: result.owner, participants: result.participants, is_archived: result.is_archived }
+      }
+      await syncTripMembership()
+      if (seq === tripSeq.value) tripAction.value = null
+    }
   } catch (error) {
-    toast.error(error.message)
+    if (seq !== tripSeq.value) return
+    action.error = error.message
+    action.offerArchive = action.kind === 'delete' && error.status === 409 && error.message.endsWith('Архівуйте поїздку')
+    if ([400, 403, 404, 409].includes(error.status) || !error.status || error.status >= 500) {
+      await syncTripMembership()
+      if (accessError.value || errorMessage.value) toast.error(error.message)
+      else if (!canManageTrip(action.kind, action.userId)) {
+        tripAction.value = null
+        toast.error(error.message)
+      }
+    }
+  } finally {
+    if (seq === tripSeq.value) isManagingTrip.value = false
   }
 }
 
@@ -447,7 +496,7 @@ const unassignOther = async ({ item, user }) => {
   pendingItemId.value = item.id
   try {
     const updated = await api.delete(`/items/${item.id}/assign?user_id=${user.id}`)
-    toast.success(`Позначку ${user.username} знято. Річ знову вільна.`)
+    toast.success(`Позначку ${displayUsername(user.username)} знято. Річ знову вільна.`)
     applyItemUpdate(updated)
     await refreshTripStats()
   } catch (error) {
@@ -524,18 +573,6 @@ const deleteItem = async (itemId) => {
     await api.delete(`/items/${itemId}`)
     await fetchTripData()
     toast.success('Річ видалено.')
-  } catch (error) {
-    toast.error(error.message)
-  }
-}
-
-// Видалення поїздки (ТІЛЬКИ ДЛЯ ОРГАНІЗАТОРА)
-const deleteTrip = async () => {
-  if (!confirm('УВАГА! Ти дійсно хочеш видалити цю поїздку назавжди?')) return
-
-  try {
-    await api.delete(`/trips/${tripId.value}`)
-    router.push('/')
   } catch (error) {
     toast.error(error.message)
   }
@@ -622,6 +659,9 @@ watch(() => route.params.id, () => {
   accessError.value = false
   activeTab.value = 'items'
   historyVersion.value = 0
+  membershipVersion.value = 0
+  tripAction.value = null
+  isManagingTrip.value = false
   showCopyModal.value = false
   categoryToDelete.value = null
   loadTrip()
@@ -654,8 +694,8 @@ onMounted(loadTrip)
         :currentUserId="currentUserId" 
         :isParticipant="isParticipant"
         :is-archived="isArchived"
-        @leave="leaveTrip"
-        @delete="deleteTrip"
+        @leave="askTripAction('leave')"
+        @delete="askTripAction('delete')"
         @rename="renameTrip"
         @archive="archiveTrip"
         @unarchive="unarchiveTrip"
@@ -677,8 +717,8 @@ onMounted(loadTrip)
         :owner-id="trip.owner?.id"
         :current-user-id="currentUserId"
         :is-archived="isArchived"
-        @remove="removeParticipant"
-        @transfer="transferOwnership"
+        @remove="askTripAction('remove', $event)"
+        @transfer="askTripAction('transfer', $event)"
       />
       
       <!-- вкладки: Речі / Історія -->
@@ -758,8 +798,43 @@ onMounted(loadTrip)
           :current-user-id="currentUserId"
           :owner-id="trip.owner?.id"
           :is-archived="isArchived"
+          :membership-version="membershipVersion"
           @changed="budgetChanged"
+          @access-changed="syncTripMembership"
         />
+      </div>
+
+      <div v-if="tripAction" class="modal-overlay trip-action-overlay" @click.self="closeTripAction" @keydown.esc="closeTripAction">
+        <div class="delete-cat-modal trip-action-modal" role="dialog" aria-modal="true" aria-labelledby="trip-action-title">
+          <h3 id="trip-action-title">{{ tripActionTitle }}</h3>
+          <template v-if="isReviewingBalance">
+            <p v-if="tripAction.kind === 'leave'">Ви втратите доступ до поїздки, а ваші призначення речей буде знято.</p>
+            <p v-else>Учасник втратить доступ до поїздки, а його призначення речей буде знято.</p>
+            <p>Фінансова історія та незакриті зобов’язання збережуться. Баланс наведено для інформації: він може змінитися й не блокує дію.</p>
+            <p class="balance-note" role="status">
+              <template v-if="tripAction.loadingBalance">Перевіряємо баланс…</template>
+              <template v-else-if="tripAction.net === null">Не вдалося перевірити баланс. Ви все одно можете продовжити.</template>
+              <template v-else-if="tripAction.net === 0">Незакритих фінансових зобов’язань немає.</template>
+              <template v-else-if="tripAction.net < 0">
+                {{ tripAction.kind === 'leave' ? 'Ви винні' : 'Учасник винен' }}: <strong>{{ formatMoney(Math.abs(tripAction.net)) }}</strong>
+              </template>
+              <template v-else>
+                {{ tripAction.kind === 'leave' ? 'Вам належить' : 'Учаснику належить' }}: <strong>{{ formatMoney(tripAction.net) }}</strong>
+              </template>
+            </p>
+          </template>
+          <p v-else-if="tripAction.kind === 'transfer'">Ви станете звичайним учасником і втратите дії, доступні лише організатору.</p>
+          <p v-else>Ця дія незворотна. Поїздку та її дані буде видалено, якщо сервер дозволить видалення.</p>
+          <p v-if="tripAction.error" class="trip-action-error" role="alert">{{ tripAction.error }}</p>
+          <div class="modal-actions">
+            <button ref="cancelTripActionButton" type="button" class="btn-cancel" :disabled="isManagingTrip" @click="closeTripAction">Скасувати</button>
+            <button v-if="tripAction.offerArchive && !isArchived" type="button" class="btn-cancel" :disabled="isManagingTrip"
+              @click="closeTripAction(); archiveTrip()">Архівувати натомість</button>
+            <button type="button" class="btn-danger" :disabled="isManagingTrip || tripAction.loadingBalance" @click="confirmTripAction">
+              {{ isManagingTrip ? 'Зачекайте…' : tripActionLabels[tripAction.kind] }}
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- модалка видалення категорії -->
@@ -920,6 +995,28 @@ onMounted(loadTrip)
 .delete-cat-modal h3 {
   margin: 0 0 8px;
   color: #2c3e50;
+}
+.trip-action-overlay {
+  padding: 12px;
+}
+.trip-action-modal {
+  box-sizing: border-box;
+  max-height: 90vh;
+  max-height: 90dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: clamp(16px, 4vw, 25px);
+}
+.trip-action-modal .modal-actions {
+  flex-wrap: wrap;
+}
+.balance-note {
+  background: #f1f2f6;
+  border-radius: 6px;
+  padding: 10px;
+}
+.trip-action-error {
+  color: #c0392b;
 }
 .delete-cat-modal .hint {
   margin: 0 0 14px;

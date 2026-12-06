@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import api from '../services/api'
 import UserAvatar from './UserAvatar.vue'
 import { formatMoney } from '../utils/money'
+import { displayUsername } from '../utils/userDisplay'
 
 const props = defineProps({
   // Без tripId — стрічка профілю (/users/me/activities), з tripId — стрічка поїздки.
@@ -145,9 +146,10 @@ watch(() => props.refreshKey, () => fetchFeed())
             :username="act.actor?.username"
             :color="act.actor?.avatar_color"
             :size="28"
+            :is-deleted="!act.actor"
           />
           <div class="feed-text">
-            <span class="feed-actor">{{ act.actor?.username || 'Видалений користувач' }}</span>
+            <span class="feed-actor">{{ displayUsername(act.actor?.username) }}</span>
             {{ actionText(act) }}
             <router-link
               v-if="showTripTitle"

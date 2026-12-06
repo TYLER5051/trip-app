@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { formatMoney, settlementAmount } from '../utils/money'
 import UserAvatar from '../components/UserAvatar.vue'
+import { deletedAccountLabel, isDeletedUsername } from '../utils/userDisplay'
 
 const props = defineProps({
   settlement: { type: Object, default: null },
@@ -10,15 +11,16 @@ const props = defineProps({
   loading: Boolean,
   disabled: Boolean,
   blocked: Boolean,
+  retryUnavailable: Boolean,
   pending: { type: Object, default: null },
   message: { type: String, default: '' },
 })
-const emit = defineEmits(['close', 'confirm', 'retry', 'refresh'])
+const emit = defineEmits(['close', 'confirm', 'retry', 'dismiss-retry', 'refresh'])
 
 const selected = ref(null)
 const amount = ref('')
 const validAmount = computed(() => selected.value && settlementAmount(amount.value, selected.value.amount))
-const person = (user, former, deleted) => ({ user, former, deleted })
+const person = (user, former, deleted) => ({ user, former, deleted: deleted || isDeletedUsername(user.username) })
 const groups = computed(() => {
   const rows = [
     ...(props.settlement?.bank_payouts || []).map(p => ({
@@ -69,8 +71,15 @@ function submit() {
       </div>
 
       <div v-if="pending" class="notice" role="status">
-        <p>Результат запиту невідомий: {{ pending.label }}. Повтор надішле той самий запит без створення дубліката.</p>
-        <button type="button" class="btn-save" :disabled="disabled" @click="emit('retry')">Повторити запит</button>
+        <p>Результат запиту невідомий: {{ pending.label }}.</p>
+        <template v-if="retryUnavailable">
+          <p>Повтор недоступний із поточними правами або розрахунок не знайдено. Перевірте фінансову історію.</p>
+          <button type="button" class="btn-cancel" :disabled="disabled" @click="emit('dismiss-retry')">Закрити запит без повтору</button>
+        </template>
+        <template v-else>
+          <p>Повтор надішле той самий запит без створення дубліката.</p>
+          <button type="button" class="btn-save" :disabled="disabled" @click="emit('retry')">Повторити запит</button>
+        </template>
       </div>
       <p v-if="message" class="notice" role="status">{{ message }}</p>
       <p v-if="loading" class="settlement-empty" role="status">Оновлення розрахунків…</p>
@@ -85,8 +94,8 @@ function submit() {
               <template v-for="(p, index) in [row.from, row.to]" :key="index">
                 <span v-if="index === 1" class="arrow">→</span>
                 <span v-if="p" class="person">
-                  <UserAvatar :username="p.deleted ? '' : p.user.username" :color="p.user.avatar_color" :size="26" />
-                  <span class="who">{{ p.deleted ? 'Видалений акаунт' : p.user.username }}</span>
+                  <UserAvatar :username="p.user.username" :color="p.user.avatar_color" :size="26" :is-deleted="p.deleted" />
+                  <span class="who">{{ p.deleted ? deletedAccountLabel(p.user.id) : p.user.username }}</span>
                   <span v-if="p.former && !p.deleted" class="badge">Колишній учасник</span>
                 </span>
               </template>

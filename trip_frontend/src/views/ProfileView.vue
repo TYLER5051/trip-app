@@ -7,6 +7,7 @@ import TripCard from '../components/TripCard.vue'
 import UserAvatar from '../components/UserAvatar.vue'
 import ActivityFeed from '../components/ActivityFeed.vue'
 import { AVATAR_COLORS } from '../utils/avatar'
+import { formatMoney } from '../utils/money'
 
 const router = useRouter()
 
@@ -246,28 +247,58 @@ const changePassword = async () => {
 const deletePassword = ref('')
 const isDeleting = ref(false)
 const deleteError = ref('')
+const showAccountStatus = ref(false)
+const accountStatus = ref(null)
+const isLoadingAccountStatus = ref(false)
+const accountStatusError = ref('')
+
+const loadAccountStatus = async () => {
+  if (isLoadingAccountStatus.value || isDeleting.value) return
+  showAccountStatus.value = true
+  accountStatus.value = null
+  accountStatusError.value = ''
+  deletePassword.value = ''
+  deleteError.value = ''
+  isLoadingAccountStatus.value = true
+  try {
+    accountStatus.value = await api.get('/users/me/account-status')
+  } catch (error) {
+    accountStatusError.value = error.message
+  } finally {
+    isLoadingAccountStatus.value = false
+  }
+}
+
+const closeAccountStatus = () => {
+  if (isDeleting.value || isLoadingAccountStatus.value) return
+  showAccountStatus.value = false
+  accountStatus.value = null
+  deletePassword.value = ''
+  deleteError.value = ''
+}
 
 const deleteAccount = async () => {
+  if (!accountStatus.value?.can_delete || !deletePassword.value || isDeleting.value || isLoadingAccountStatus.value) return
   deleteError.value = ''
-
-  if (!deletePassword.value) {
-    deleteError.value = 'Введіть поточний пароль для підтвердження'
-    return
-  }
-
-  if (!confirm(
-    'УВАГА! Це незворотна дія. Усі ваші поїздки, де ви організатор, і ваші дані будуть видалені. Продовжити?'
-  )) return
-
   isDeleting.value = true
+  let conflictMessage = ''
   try {
     await api.delete('/users/me', { current_password: deletePassword.value })
+    deletePassword.value = ''
     auth.clearSession()
-    router.push('/login')
+    await router.replace({ name: 'Login' })
   } catch (error) {
-    deleteError.value = error.message
+    if (error.status === 409) {
+      conflictMessage = error.message
+    } else {
+      deleteError.value = error.message
+    }
   } finally {
     isDeleting.value = false
+  }
+  if (conflictMessage) {
+    await loadAccountStatus()
+    deleteError.value = conflictMessage
   }
 }
 
@@ -438,22 +469,86 @@ onMounted(() => {
       <div class="password-card danger-card">
         <h3>Видалити акаунт</h3>
         <p class="palette-hint">
-          Видалення незворотне: ваші поїздки, де ви організатор, і ваші дані будуть стерті.
+          Видалення незворотне. Ви втратите доступ до акаунта й поїздок, а призначення речей буде знято.
+          Фінансова історія у збережених поїздках залишиться без вашого логіна.
         </p>
-        <form @submit.prevent="deleteAccount" class="password-form">
-          <div class="form-group">
-            <label>Поточний пароль</label>
-            <input
-              type="password"
-              v-model="deletePassword"
-              placeholder="Для підтвердження видалення"
-            />
-            <div v-if="deleteError" class="error-message">{{ deleteError }}</div>
-          </div>
-          <button type="submit" :disabled="isDeleting || !deletePassword" class="password-btn danger-btn">
-            {{ isDeleting ? 'Видаляємо...' : 'Видалити акаунт' }}
-          </button>
-        </form>
+        <button v-if="!showAccountStatus" type="button" class="password-btn danger-btn" @click="loadAccountStatus">
+          Переглянути наслідки видалення
+        </button>
+        <template v-else>
+          <p v-if="isLoadingAccountStatus" role="status">Перевіряємо наслідки видалення…</p>
+          <p v-if="accountStatusError" class="error-message" role="alert">
+            Не вдалося перевірити наслідки видалення: {{ accountStatusError }}
+          </p>
+          <form @submit.prevent="deleteAccount" class="password-form">
+            <div v-if="accountStatus" class="account-consequences">
+              <section>
+                <h4>Потрібно передати права організатора</h4>
+                <template v-if="accountStatus.trips_requiring_transfer.length">
+                  <p>Спочатку відкрийте ці поїздки та передайте права. Якщо поїздка в архіві, спершу поверніть її з архіву.</p>
+                  <ul>
+                    <li v-for="trip in accountStatus.trips_requiring_transfer" :key="trip.trip_id">
+                      <router-link :to="`/trips/${trip.trip_id}`">{{ trip.title }}</router-link>
+                    </li>
+                  </ul>
+                </template>
+                <p v-else>Немає.</p>
+              </section>
+              <section>
+                <h4>Поїздки, які будуть видалені</h4>
+                <ul v-if="accountStatus.trips_to_delete.length">
+                  <li v-for="trip in accountStatus.trips_to_delete" :key="trip.trip_id">{{ trip.title }}</li>
+                </ul>
+                <p v-else>Немає.</p>
+              </section>
+              <section>
+                <h4>Поїздки, які будуть збережені й архівовані</h4>
+                <template v-if="accountStatus.trips_to_archive.length">
+                  <p>У цих поїздках немає інших активних учасників. Фінансова історія збережеться, але після видалення акаунта ви втратите доступ, а колишні учасники не зможуть повернутися до поїздок чи провести в них розрахунки.</p>
+                  <ul>
+                    <li v-for="trip in accountStatus.trips_to_archive" :key="trip.trip_id">{{ trip.title }}</li>
+                  </ul>
+                </template>
+                <p v-else>Немає.</p>
+              </section>
+              <section>
+                <h4>Незакриті фінансові зобов’язання</h4>
+                <template v-if="accountStatus.unsettled_balances.length">
+                  <ul>
+                    <li v-for="balance in accountStatus.unsettled_balances" :key="balance.trip_id">
+                      {{ balance.title }}: {{ Number(balance.net) < 0 ? 'Ви винні' : 'Вам належить' }} {{ formatMoney(Math.abs(Number(balance.net))) }}
+                    </li>
+                  </ul>
+                  <p>Це поточні баланси; вони можуть змінитися і не блокують видалення. Видалення акаунта не погашає зобов’язань.</p>
+                </template>
+                <p v-else>Немає.</p>
+              </section>
+            </div>
+            <div v-if="accountStatus?.can_delete" class="form-group">
+              <label for="delete-account-password">Поточний пароль</label>
+              <input
+                id="delete-account-password"
+                v-model="deletePassword"
+                type="password"
+                autocomplete="current-password"
+                :disabled="isDeleting"
+                placeholder="Для підтвердження видалення"
+              />
+            </div>
+            <div v-if="deleteError" class="error-message" role="alert">{{ deleteError }}</div>
+            <div class="account-actions">
+              <button type="button" class="password-btn account-cancel" :disabled="isDeleting || isLoadingAccountStatus" @click="closeAccountStatus">
+                Скасувати
+              </button>
+              <button v-if="accountStatusError || (accountStatus && !accountStatus.can_delete)" type="button" class="password-btn" @click="loadAccountStatus">
+                Оновити статус
+              </button>
+              <button v-if="accountStatus?.can_delete" type="submit" :disabled="isDeleting || !deletePassword" class="password-btn danger-btn">
+                {{ isDeleting ? 'Видаляємо…' : 'Видалити акаунт назавжди' }}
+              </button>
+            </div>
+          </form>
+        </template>
       </div>
 
       <div class="trips-section">
@@ -636,6 +731,38 @@ onMounted(() => {
 }
 .danger-btn:disabled {
   background-color: #98a6ad;
+}
+.account-consequences {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.account-consequences section {
+  border: 1px solid #e1e8ed;
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 14px;
+}
+.account-consequences h4 {
+  margin: 0 0 6px;
+}
+.account-consequences p, .account-consequences ul {
+  margin: 4px 0 0;
+}
+.account-consequences ul {
+  padding-inline-start: 20px;
+}
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.account-cancel {
+  background: #ecf0f1;
+  color: #34495e;
+}
+.account-cancel:hover:not(:disabled) {
+  background: #dde3e7;
 }
 .error-message {
   color: #e74c3c;
