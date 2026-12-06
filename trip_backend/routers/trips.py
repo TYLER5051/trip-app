@@ -185,6 +185,8 @@ def create_category_for_trip(
     current_user: models.User = Depends(get_current_user),
     trip: models.Trip = Depends(get_accessible_trip)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
     ensure_active_trip(trip)
     existing_cat = db.query(models.Category).filter(
         models.Category.name == category.name,
@@ -210,8 +212,15 @@ def update_trip(
     trip_id: int,
     trip_update: schemas.TripUpdate,
     db: Session = Depends(get_db),
-    trip: models.Trip = Depends(get_owned_trip)
+    trip: models.Trip = Depends(get_owned_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор може редагувати поїздку")
+
     ensure_active_trip(trip)
     new_start = trip_update.start_date if "start_date" in trip_update.model_fields_set else trip.start_date
     new_end = trip_update.end_date if "end_date" in trip_update.model_fields_set else trip.end_date
@@ -245,6 +254,17 @@ def copy_trip(
     if copy_request.source_trip_id == trip_id:
         raise HTTPException(status_code=400, detail="Не можна копіювати речі з цієї ж поїздки")
 
+    source_trip = get_accessible_trip(copy_request.source_trip_id, db, current_user)
+
+    trips = sorted([trip, source_trip], key=lambda x: x.id)
+    for t in trips:
+        lock_trip(db, t)
+
+    ensure_trip_access(db, trip, current_user)
+    ensure_trip_access(db, source_trip, current_user)
+
+    ensure_active_trip(trip)
+
     source_trip = (
         db.query(models.Trip)
         .options(
@@ -252,13 +272,11 @@ def copy_trip(
             selectinload(models.Trip.categories)
         )
         .filter(models.Trip.id == copy_request.source_trip_id)
+        .populate_existing()
         .first()
     )
-    if not source_trip:
-        raise HTTPException(status_code=404, detail="Поїздку не знайдено")
 
-    if source_trip.owner_id != current_user.id and not user_is_member(db, source_trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
+    db.refresh(trip, attribute_names=["items", "categories"])
 
     current_categories = {cat.name: cat.id for cat in trip.categories}
     current_items = set(item.name for item in trip.items)
@@ -354,19 +372,16 @@ def update_categories_for_trip(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    trip = db.get(models.Trip, trip_id)
-    if trip is None:
-        raise HTTPException(status_code=404, detail="Поїздку не знайдено")
+    trip = get_accessible_trip(trip_id, db, current_user)
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     category = db.get(models.Category, category_id)
     if category is None:
         raise HTTPException(status_code=404, detail="Категорію не знайдено")
 
-    if trip.owner_id != current_user.id:
-        if not user_is_member(db, trip, current_user.id):
-            raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-        if category.created_by_id != current_user.id:
-            raise HTTPException(status_code=403, detail="Ви можете змінювати лише власні категорії (створені вами)")
+    if trip.owner_id != current_user.id and category.created_by_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Ви можете змінювати лише власні категорії (створені вами)")
 
     ensure_active_trip(trip)
 
@@ -471,8 +486,15 @@ def transfer_owner(
 def archive_trip(
     request: Request,
     trip: models.Trip = Depends(get_owned_trip),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор може архівувати поїздку")
+
     trip.is_archived = True
     db.commit()
     trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
@@ -484,8 +506,15 @@ def archive_trip(
 def unarchive_trip(
     request: Request,
     trip: models.Trip = Depends(get_owned_trip),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор може розархівувати поїздку")
+
     trip.is_archived = False
     db.commit()
     trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
@@ -502,19 +531,16 @@ def delete_category(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    trip = db.get(models.Trip, trip_id)
-    if trip is None:
-        raise HTTPException(status_code=404, detail="Поїздку не знайдено")
+    trip = get_accessible_trip(trip_id, db, current_user)
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
 
     category = db.get(models.Category, category_id)
     if category is None:
         raise HTTPException(status_code=404, detail="Категорію не знайдено")
 
-    if trip.owner_id != current_user.id:
-        if not user_is_member(db, trip, current_user.id):
-            raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-        if category.created_by_id != current_user.id:
-            raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні категорії (створені вами)")
+    if trip.owner_id != current_user.id and category.created_by_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні категорії (створені вами)")
 
     ensure_active_trip(trip)
 
@@ -541,11 +567,12 @@ def delete_category(
     category_name = category.name
     items_moved = db.query(models.Item).filter(models.Item.category_id == category.id).count()
 
-    db.query(models.Item).filter(models.Item.category_id == category.id).update(
-        {models.Item.category_id: move_to},
-        synchronize_session=False
-    )
     try:
+        db.query(models.Item).filter(models.Item.category_id == category.id).update(
+            {models.Item.category_id: move_to},
+            synchronize_session=False
+        )
+
         db.delete(category)
         log_activity(db, trip_id, current_user.id, "category_deleted", {"name": category_name, "items_moved": items_moved}, category_id=category.id)
         db.commit()

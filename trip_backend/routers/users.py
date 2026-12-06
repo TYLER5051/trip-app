@@ -247,10 +247,17 @@ def delete_account(
         .all()
     )
 
-    for trip in trips:
-        lock_trip(db, trip)
+    affected_trips = []
 
-    affected_trips = trips
+    for trip in trips:
+        try:
+            lock_trip(db, trip)
+            affected_trips.append(trip)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue
+            raise exc
+
     owned_trips = [t for t in affected_trips if t.owner_id == current_user.id]
 
     for t in owned_trips:
