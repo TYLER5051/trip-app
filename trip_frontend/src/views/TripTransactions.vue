@@ -1,0 +1,127 @@
+<script setup>
+import { computed } from 'vue'
+import { formatMoney } from '../utils/money'
+
+const props = defineProps({
+  transactions: { type: Array, required: true },
+  userLabel: { type: Function, required: true },
+  currentUserId: { type: Number, required: true },
+  ownerId: { type: Number, default: null },
+  loading: Boolean,
+  unavailable: Boolean,
+  disabled: Boolean,
+})
+
+const emit = defineEmits(['reverse'])
+const byId = computed(() => new Map(props.transactions.map(tx => [tx.id, tx])))
+const dateFormat = new Intl.DateTimeFormat('uk-UA', { dateStyle: 'short', timeStyle: 'short' })
+const types = { bank_payout: 'Виплата з банку', repayment: 'Переказ', reversal: 'Скасування' }
+
+function routeLabel(tx) {
+  const original = tx.type === 'reversal' ? byId.value.get(tx.reversal_of_id) : tx
+  if (!original) return `Розрахунок №${tx.reversal_of_id}`
+  const sender = original.type === 'bank_payout' ? 'Спільний банк' : props.userLabel(original.from_user)
+  return `${sender} → ${props.userLabel(original.to_user)}`
+}
+
+function canReverse(tx) {
+  return tx.type !== 'reversal' && !tx.is_reversed &&
+    (props.ownerId === props.currentUserId || tx.created_by?.id === props.currentUserId)
+}
+</script>
+
+<template>
+  <section class="transactions">
+    <h4>Фінансова історія</h4>
+    <p v-if="loading && !transactions.length" class="meta">Завантаження історії…</p>
+    <p v-else-if="unavailable && !transactions.length" class="meta">Не вдалося завантажити історію.</p>
+    <p v-else-if="!transactions.length" class="meta">Поки що немає розрахунків.</p>
+    <ul v-else class="transaction-list">
+      <li v-for="tx in transactions" :key="tx.id" class="transaction-row">
+        <div class="transaction-main">
+          <div class="transaction-title">
+            <strong>{{ types[tx.type] }} №{{ tx.id }}</strong>
+            <strong class="amount">{{ formatMoney(tx.amount) }}</strong>
+            <span v-if="tx.is_reversed" class="reversed">Скасовано</span>
+          </div>
+          <div>{{ routeLabel(tx) }}</div>
+          <div class="meta">
+            <span v-if="tx.type === 'reversal'">Розрахунок №{{ tx.reversal_of_id }} · </span>
+            {{ userLabel(tx.created_by) }} · {{ dateFormat.format(new Date(tx.created_at)) }}
+          </div>
+        </div>
+        <button v-if="canReverse(tx)" type="button" :disabled="disabled || loading || unavailable" @click="emit('reverse', tx)">
+          Скасувати розрахунок
+        </button>
+      </li>
+    </ul>
+  </section>
+</template>
+
+<style scoped>
+.transactions {
+  border: 1px solid #e1e8ed;
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+  color: #34495e;
+  font-size: 13px;
+}
+.transactions h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.transaction-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.transaction-row,
+.transaction-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+.transaction-row {
+  align-items: center;
+  border-bottom: 1px solid #f2f4f6;
+  padding: 8px 0;
+}
+.transaction-row:last-child {
+  border-bottom: 0;
+}
+.transaction-main {
+  flex: 1 1 210px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.meta {
+  color: #657483;
+  font-size: 12px;
+}
+.amount {
+  white-space: nowrap;
+}
+.reversed,
+button {
+  background: #f1f2f6;
+  color: #34495e;
+  border: 0;
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+button {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-weight: bold;
+}
+button:hover:not(:disabled) {
+  background: #dde3e7;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+</style>

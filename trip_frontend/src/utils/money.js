@@ -17,3 +17,10 @@ export function toDecimalString(value) {
   if (!Number.isFinite(num)) return '0.00'
   return num.toFixed(2)
 }
+
+export function settlementAmount(value, maximum) {
+  const match = /^(\d{1,10})(?:[.,](\d{1,2}))?$/.exec(String(value).trim())
+  if (!match) return null
+  const amount = `${Number(match[1])}.${(match[2] || '').padEnd(2, '0')}`
+  return Number(amount) > 0 && Number(amount) <= Number(maximum) ? amount : null
+}

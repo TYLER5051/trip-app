@@ -5,6 +5,7 @@ import api from '../services/api'
 import { formatMoney, toDecimalString } from '../utils/money'
 import TripExpenseForm from './TripExpenseForm.vue'
 import TripSettlement from './TripSettlement.vue'
+import TripTransactions from './TripTransactions.vue'
 import UserAvatar from '../components/UserAvatar.vue'
 
 const props = defineProps({
@@ -36,35 +37,106 @@ const contributionModal = ref(null)
 const showExpenseForm = ref(false)
 const editingExpense = ref(null)
 const showSettlementModal = ref(false)
-const isSettlementLoading = ref(false)
 const settlement = ref(null)
+const transactions = ref([])
+const isRefreshingFinance = ref(false)
+const isWritingSettlement = ref(false)
+const financeMessage = ref('')
+const historyUnavailable = ref(false)
+const financeUnavailable = ref(true)
 
 const contributionAmount = ref('')
 const contributionNote = ref('')
 
 const budgetUrl = () => `/trips/${props.tripId}/budget`
 
+const pendingKey = `trip-finance:${props.tripId}:${props.currentUserId}`
+const pending = ref(null)
+try {
+  pending.value = JSON.parse(sessionStorage.getItem(pendingKey))
+} catch {
+  pending.value = null
+}
+
+function setPending(operation) {
+  const previous = pending.value
+  pending.value = operation
+  try {
+    if (operation) sessionStorage.setItem(pendingKey, JSON.stringify(operation))
+    else if (sessionStorage.getItem(pendingKey) === JSON.stringify(previous)) sessionStorage.removeItem(pendingKey)
+  } catch {
+    return
+  }
+}
+
+const balancesByUser = computed(() => new Map((overview.value?.participants || []).map(p => [p.user.id, p])))
+const balanceGroups = computed(() => {
+  const balances = overview.value?.participants || []
+  return [
+    { title: 'Активні учасники', people: balances.filter(p => !p.is_former && !p.is_deleted) },
+    { title: 'Колишні учасники', people: balances.filter(p => p.is_former && !p.is_deleted) },
+    { title: 'Видалені акаунти', people: balances.filter(p => p.is_deleted) },
+  ].filter(group => group.people.length)
+})
+const statusOf = (user) => {
+  const balance = balancesByUser.value.get(user?.id)
+  if (!user || balance?.is_deleted || user.username?.startsWith('deleted_')) return 'deleted'
+  return balance?.is_former ? 'former' : 'active'
+}
+const activeMembers = computed(() => props.members.filter(user => statusOf(user) === 'active'))
+const isActiveMember = (user) => activeMembers.value.some(member => member.id === user?.id)
+const isCrudBusy = computed(() => isSavingContribution.value || isSavingExpense.value || isDeleting.value)
+const financeBusy = computed(() => isRefreshingFinance.value || isWritingSettlement.value || isCrudBusy.value)
+const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value)
+const crudDisabled = computed(() => props.isArchived || !overview.value || financeUnavailable.value || financeBusy.value || !!pending.value)
 const canManageContribution = (c) =>
   props.currentUserId === props.ownerId || props.currentUserId === c.user?.id
 
 const canManageExpense = (e) =>
   props.currentUserId === props.ownerId || props.currentUserId === e.created_by?.id
 
-const canEditExpense = (e) =>
-  canManageExpense(e) &&
-  !(e.shares || []).some(s => !s.user) &&
-  (e.paid_from_pool || !!e.paid_by_user)
+const canChangeContribution = c => canManageContribution(c) && isActiveMember(c.user)
+const canChangeExpense = e => canManageExpense(e) && (e.shares || []).every(s => isActiveMember(s.user)) &&
+  (e.paid_from_pool || isActiveMember(e.paid_by_user))
 
 function formatDate(iso) {
   return new Date(iso).toLocaleString('uk-UA', { dateStyle: 'short', timeStyle: 'short' })
 }
 
 function usernameOf(user) {
-  return user?.username || 'Видалений користувач'
+  return statusOf(user) === 'deleted' ? 'Видалений акаунт' : user.username
 }
+
+const userLabel = user => `${usernameOf(user)}${statusOf(user) === 'former' ? ' (колишній учасник)' : ''}`
+const pendingDetails = computed(() => {
+  if (!pending.value || isWritingSettlement.value) return null
+  if (pending.value.kind === 'reversal') return { label: `скасування розрахунку №${pending.value.id}` }
+  const { from_user_id, to_user_id, amount, type } = pending.value.payload
+  const labelForId = id => {
+    const user = balancesByUser.value.get(id)?.user
+    return user ? userLabel(user) : `учасник №${id}`
+  }
+  const sender = type === 'bank_payout' ? 'Спільний банк' : labelForId(from_user_id)
+  return { label: `${sender} → ${labelForId(to_user_id)}, ${formatMoney(amount)}` }
+})
 
 const fetchOverview = async () => {
   overview.value = await api.get(`${budgetUrl()}/overview`)
+}
+
+const fetchTransactions = async () => {
+  try {
+    transactions.value = await api.get(`${budgetUrl()}/transactions`)
+    historyUnavailable.value = false
+  } catch (error) {
+    historyUnavailable.value = true
+    throw error
+  }
+}
+
+const fetchSettlement = async () => {
+  settlement.value = null
+  settlement.value = await api.get(`${budgetUrl()}/settlement`)
 }
 
 const appendUnique = (list, newItems) => {
@@ -78,14 +150,9 @@ const appendUnique = (list, newItems) => {
 }
 
 const fetchList = async (reset) => {
-  if (reset) {
-    contributions.value = []
-    expenses.value = []
-    offset.value = 0
-    total.value = 0
-  }
-  const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset.value) })
-  const data = await api.get(`${budgetUrl()}/?${params.toString()}`)
+  const pageOffset = reset ? 0 : offset.value
+  const params = new URLSearchParams({ limit: String(LIMIT), offset: String(pageOffset) })
+  const data = await api.get(`${budgetUrl()}?${params.toString()}`)
   if (reset) {
     contributions.value = data.contributions
     expenses.value = data.expenses
@@ -94,21 +161,35 @@ const fetchList = async (reset) => {
     appendUnique(expenses, data.expenses)
   }
   total.value = data.total
-  offset.value += LIMIT
+  offset.value = pageOffset + LIMIT
 }
 
-const loadBudget = async () => {
-  isLoading.value = true
+async function refreshFinance({ records = false, notice = '' } = {}) {
+  if (isRefreshingFinance.value) return
+  isRefreshingFinance.value = true
+  financeMessage.value = notice
   try {
-    await Promise.all([fetchList(true), fetchOverview()])
-  } catch (error) {
-    toast.error(error.message)
+    const reads = [fetchOverview(), fetchTransactions()]
+    if (showSettlementModal.value) reads.push(fetchSettlement())
+    else settlement.value = null
+    if (records) reads.push(fetchList(true))
+    const results = await Promise.allSettled(reads)
+    financeUnavailable.value = results[0].status === 'rejected'
+    if (results.some(result => result.status === 'rejected')) {
+      financeMessage.value = [notice, 'Не вдалося оновити всі фінансові дані. Спробуйте оновити їх ще раз.'].filter(Boolean).join(' ')
+    }
   } finally {
-    isLoading.value = false
+    isRefreshingFinance.value = false
   }
 }
 
+async function loadBudget() {
+  await refreshFinance({ records: true })
+  isLoading.value = false
+}
+
 const loadMore = async () => {
+  if (isLoadingMore.value || financeBusy.value) return
   isLoadingMore.value = true
   try {
     await fetchList(false)
@@ -120,8 +201,19 @@ const loadMore = async () => {
 }
 
 const refresh = async () => {
-  await loadBudget()
+  await refreshFinance({ records: true })
   emit('changed')
+}
+
+async function handleRecordError(error, closeForm = () => {}) {
+  toast.error(error.message)
+  if (error.status === 409 || !error.status || error.status >= 500) {
+    if (error.status !== 409) closeForm()
+    const notice = error.status === 409
+      ? 'Дані змінилися. Перевірте оновлені записи перед повторною дією.'
+      : 'Результат запису невідомий. Перевірте список, перш ніж повторювати дію.'
+    await refreshFinance({ records: true, notice })
+  }
 }
 
 const openAddContribution = () => {
@@ -150,12 +242,13 @@ const contributionAmountNum = computed(() => {
 const canSubmitContribution = computed(() => contributionAmountNum.value > 0)
 
 const submitContribution = () => {
-  if (!canSubmitContribution.value || isSavingContribution.value) return
+  if (!canSubmitContribution.value || crudDisabled.value || isLoadingMore.value) return
   saveContribution({ amount: contributionAmountNum.value, note: contributionNote.value })
 }
 
 const saveContribution = async ({ amount, note }) => {
   const isEdit = contributionModal.value?.mode === 'edit'
+  if (isEdit && !canChangeContribution(contributionModal.value.record)) return
   isSavingContribution.value = true
   try {
     const body = { amount: toDecimalString(amount), note: note.trim() || null }
@@ -168,13 +261,14 @@ const saveContribution = async ({ amount, note }) => {
     contributionModal.value = null
     await refresh()
   } catch (error) {
-    toast.error(error.message)
+    await handleRecordError(error, () => { contributionModal.value = null })
   } finally {
     isSavingContribution.value = false
   }
 }
 
 const deleteContribution = async (record) => {
+  if (crudDisabled.value || isLoadingMore.value || !canChangeContribution(record)) return
   if (!confirm(`Видалити внесок ${formatMoney(record.amount)}? Банк зменшиться на цю суму.`)) return
   isDeleting.value = true
   try {
@@ -182,7 +276,7 @@ const deleteContribution = async (record) => {
     toast.success('Внесок видалено.')
     await refresh()
   } catch (error) {
-    toast.error(error.message)
+    await handleRecordError(error)
   } finally {
     isDeleting.value = false
   }
@@ -206,6 +300,7 @@ const closeExpenseForm = () => {
 
 const saveExpense = async (payload) => {
   const isEdit = !!editingExpense.value
+  if (crudDisabled.value || isLoadingMore.value || (isEdit && !canChangeExpense(editingExpense.value))) return
   isSavingExpense.value = true
   try {
     if (isEdit) {
@@ -218,13 +313,17 @@ const saveExpense = async (payload) => {
     editingExpense.value = null
     await refresh()
   } catch (error) {
-    toast.error(error.message)
+    await handleRecordError(error, () => {
+      showExpenseForm.value = false
+      editingExpense.value = null
+    })
   } finally {
     isSavingExpense.value = false
   }
 }
 
 const deleteExpense = async (record) => {
+  if (crudDisabled.value || isLoadingMore.value || !canChangeExpense(record)) return
   if (!confirm(`Видалити витрату «${record.name}» на ${formatMoney(record.amount)}?`)) return
   isDeleting.value = true
   try {
@@ -232,23 +331,94 @@ const deleteExpense = async (record) => {
     toast.success('Витрату видалено.')
     await refresh()
   } catch (error) {
-    toast.error(error.message)
+    await handleRecordError(error)
   } finally {
     isDeleting.value = false
   }
 }
 
 const openSettlement = async () => {
+  if (financeBusy.value || isLoadingMore.value) return
   showSettlementModal.value = true
-  settlement.value = null
-  isSettlementLoading.value = true
+  await refreshFinance()
+}
+
+function newIdempotencyKey() {
+  if (crypto.randomUUID) return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+async function sendFinanceOperation(operation) {
+  const endpoint = operation.kind === 'settlement' ? '/settlements' : `/transactions/${operation.id}/reversal`
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 20000)
+  let result
   try {
-    settlement.value = await api.get(`${budgetUrl()}/settlement`)
+    result = await api.post(`${budgetUrl()}${endpoint}`, operation.payload, { signal: controller.signal })
+    if (!result?.id) throw new Error('Сервер не повернув підтвердження операції.')
+  } catch (error) {
+    if (!error.status || error.status >= 500 || error.status === 429) {
+      toast.error('Немає підтвердження результату. Повторіть той самий запит із бюджету.')
+      return
+    }
+    setPending(null)
+    if (error.status === 409) {
+      toast.error(error.message)
+      await refreshFinance({ records: true, notice: 'Фінансові дані змінилися. Перевірте оновлені дані перед новим підтвердженням.' })
+    } else {
+      toast.error(error.message)
+      if ([400, 403, 404].includes(error.status)) await refreshFinance({ records: true })
+    }
+    return
+  } finally {
+    clearTimeout(timeout)
+  }
+  setPending(null)
+  const message = operation.kind === 'reversal' ? 'Розрахунок скасовано.' : result.is_reversed
+    ? 'Запит уже був виконаний, але цей розрахунок згодом скасували.' : 'Розрахунок підтверджено.'
+  toast.success(message)
+  await refreshFinance()
+}
+
+async function runFinanceOperation(operation) {
+  if (financeBusy.value || isLoadingMore.value || (pending.value && pending.value !== operation)) return
+  isWritingSettlement.value = true
+  setPending(operation)
+  try {
+    await sendFinanceOperation(operation)
+  } finally {
+    isWritingSettlement.value = false
+  }
+}
+
+function confirmSettlement(payload) {
+  if (pending.value || !settlement.value || payload.expected_finance_version !== settlement.value.finance_version ||
+    (props.currentUserId !== props.ownerId && props.currentUserId !== payload.to_user_id)) return
+  return runFinanceOperation({ kind: 'settlement', payload: { ...payload, idempotency_key: newIdempotencyKey() } })
+}
+
+function retryFinanceOperation() {
+  if (pending.value) return runFinanceOperation(pending.value)
+}
+
+async function reverseTransaction(tx) {
+  if (financeBusy.value || isLoadingMore.value || pending.value || tx.is_reversed || tx.type === 'reversal' ||
+    (props.currentUserId !== props.ownerId && props.currentUserId !== tx.created_by?.id)) return
+  isWritingSettlement.value = true
+  try {
+    const snapshot = await api.get(`${budgetUrl()}/settlement`)
+    if (!confirm(`Скасувати розрахунок №${tx.id} на ${formatMoney(tx.amount)}?`)) return
+    const operation = { kind: 'reversal', id: tx.id, payload: { expected_finance_version: snapshot.finance_version } }
+    setPending(operation)
+    await sendFinanceOperation(operation)
   } catch (error) {
     toast.error(error.message)
-    showSettlementModal.value = false
   } finally {
-    isSettlementLoading.value = false
+    isWritingSettlement.value = false
   }
 }
 
@@ -260,6 +430,15 @@ onMounted(loadBudget)
     <div v-if="isLoading && !overview" class="budget-loading">Завантаження бюджету...</div>
 
     <template v-else>
+      <div v-if="financeMessage && !showSettlementModal" class="finance-notice" role="status">
+        <span>{{ financeMessage }}</span>
+        <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="refreshFinance({ records: true })">Оновити дані</button>
+      </div>
+      <div v-if="pending && !showSettlementModal" class="finance-notice" role="status">
+        <span>{{ isWritingSettlement ? 'Надсилаємо запит…' : `Результат запиту невідомий: ${pendingDetails?.label}.` }}</span>
+        <button v-if="pending.kind === 'settlement'" type="button" class="btn-cancel" :disabled="actionsBusy" @click="openSettlement">Переглянути запит</button>
+        <button v-else type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryFinanceOperation">Повторити скасування №{{ pending.id }}</button>
+      </div>
       <div v-if="overview" class="overview-grid">
         <div class="overview-item">
           <span class="ov-label">Внесено в банк</span>
@@ -268,6 +447,10 @@ onMounted(loadBudget)
         <div class="overview-item">
           <span class="ov-label">Витрачено</span>
           <span class="ov-value">{{ formatMoney(overview.total_expenses) }}</span>
+        </div>
+        <div class="overview-item">
+          <span class="ov-label">Виплачено з банку</span>
+          <span class="ov-value">{{ formatMoney(overview.total_bank_payouts) }}</span>
         </div>
         <div class="overview-item bank">
           <span class="ov-label">Залишок у банку</span>
@@ -278,28 +461,29 @@ onMounted(loadBudget)
       </div>
 
       <div class="budget-actions">
-        <button v-if="!isArchived" class="budget-action-btn" @click="openAddContribution">➕ Внести кошти</button>
-        <button v-if="!isArchived" class="budget-action-btn" @click="openAddExpense">🧾 Додати витрату</button>
-        <button class="budget-action-btn" @click="openSettlement">🧮 Розрахунки</button>
+        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || actionsBusy" @click="openAddContribution">➕ Внести кошти</button>
+        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || actionsBusy" @click="openAddExpense">🧾 Додати витрату</button>
+        <button class="budget-action-btn" :disabled="actionsBusy" @click="openSettlement">🧮 Розрахунки</button>
       </div>
 
       <div v-if="overview?.participants?.length" class="balances-card">
         <h4>Баланси учасників</h4>
-        <ul class="balances-list">
-          <li v-for="p in overview.participants" :key="p.user?.id" class="balance-row">
-            <UserAvatar :username="p.user?.username" :color="p.user?.avatar_color" :size="24" />
-            <span class="balance-name">{{ usernameOf(p.user) }}</span>
-            <span class="balance-sub">
-              внески {{ formatMoney(p.contributed) }} · оплати {{ formatMoney(p.paid_by_self) }} · частки {{ formatMoney(p.share_costs) }}
-            </span>
-            <span class="balance-net" :class="{ positive: Number(p.net) > 0, negative: Number(p.net) < 0 }">
-              {{ Number(p.net) >= 0 ? '+' : '' }}{{ formatMoney(p.net) }}
-            </span>
-          </li>
-        </ul>
-        <p v-if="overview.deleted_users && Number(overview.deleted_users.net) !== 0" class="deleted-note">
-          Кошти видалених учасників ({{ formatMoney(overview.deleted_users.net) }}) враховуються в розрахунках окремо.
-        </p>
+        <section v-for="group in balanceGroups" :key="group.title" class="balance-group">
+          <h5>{{ group.title }}</h5>
+          <ul class="balances-list">
+            <li v-for="p in group.people" :key="p.user.id" class="balance-row">
+              <UserAvatar :username="usernameOf(p.user)" :color="p.user.avatar_color" :size="24" />
+              <span class="balance-name">{{ usernameOf(p.user) }}</span>
+              <span class="balance-sub">
+                внески {{ formatMoney(p.contributed) }} · оплати {{ formatMoney(p.paid_by_self) }} · частки {{ formatMoney(p.share_costs) }}
+                <br />виплати з банку {{ formatMoney(p.bank_payouts) }} · надіслано {{ formatMoney(p.repayments_sent) }} · отримано {{ formatMoney(p.repayments_received) }}
+              </span>
+              <span class="balance-net" :class="{ positive: Number(p.net) > 0, negative: Number(p.net) < 0 }">
+                {{ Number(p.net) >= 0 ? '+' : '' }}{{ formatMoney(p.net) }}
+              </span>
+            </li>
+          </ul>
+        </section>
       </div>
 
       <div class="entries">
@@ -308,10 +492,10 @@ onMounted(loadBudget)
           <p v-if="contributions.length === 0" class="entries-empty">Поки що немає внесків.</p>
           <ul v-else class="entry-list">
             <li v-for="c in contributions" :key="'c' + c.id" class="entry-row">
-              <UserAvatar :username="c.user?.username" :color="c.user?.avatar_color" :size="28" />
+              <UserAvatar :username="usernameOf(c.user)" :color="c.user?.avatar_color" :size="28" />
               <div class="entry-main">
                 <div class="entry-title">
-                  <strong>{{ usernameOf(c.user) }}</strong>
+                  <strong>{{ userLabel(c.user) }}</strong>
                   <span class="entry-amount plus">+ {{ formatMoney(c.amount) }}</span>
                 </div>
                 <div class="entry-meta">
@@ -319,9 +503,9 @@ onMounted(loadBudget)
                   <span class="entry-date">{{ formatDate(c.created_at) }}</span>
                 </div>
               </div>
-              <div v-if="!isArchived && canManageContribution(c)" class="entry-actions">
-                <button class="icon-btn" title="Редагувати" @click="openEditContribution(c)">✏️</button>
-                <button class="icon-btn" title="Видалити" :disabled="isDeleting" @click="deleteContribution(c)">🗑️</button>
+              <div v-if="!isArchived && canChangeContribution(c)" class="entry-actions">
+                <button class="icon-btn" title="Редагувати" :disabled="crudDisabled || actionsBusy" @click="openEditContribution(c)">✏️</button>
+                <button class="icon-btn" title="Видалити" :disabled="crudDisabled || actionsBusy" @click="deleteContribution(c)">🗑️</button>
               </div>
             </li>
           </ul>
@@ -332,7 +516,7 @@ onMounted(loadBudget)
           <p v-if="expenses.length === 0" class="entries-empty">Поки що немає витрат.</p>
           <ul v-else class="entry-list">
             <li v-for="e in expenses" :key="'e' + e.id" class="entry-row">
-              <UserAvatar :username="e.created_by?.username" :color="e.created_by?.avatar_color" :size="28" />
+              <UserAvatar :username="usernameOf(e.created_by)" :color="e.created_by?.avatar_color" :size="28" />
               <div class="entry-main">
                 <div class="entry-title">
                   <strong>{{ e.name }}</strong>
@@ -340,29 +524,40 @@ onMounted(loadBudget)
                 </div>
                 <div class="entry-meta">
                   <span class="entry-badge" :class="e.paid_from_pool ? 'pool' : 'personal'">
-                    {{ e.paid_from_pool ? 'з банку' : `оплатив ${usernameOf(e.paid_by_user)}` }}
+                    {{ e.paid_from_pool ? 'з банку' : `оплатив ${userLabel(e.paid_by_user)}` }}
                   </span>
                   <span v-if="e.note">{{ e.note }}</span>
                   <span class="entry-date">{{ formatDate(e.created_at) }}</span>
                 </div>
                 <div v-if="e.shares?.length" class="entry-shares">
                   <span v-for="(s, i) in e.shares" :key="'s' + i" class="share-chip">
-                    {{ usernameOf(s.user) }}: {{ formatMoney(s.amount) }}
+                    {{ userLabel(s.user) }}: {{ formatMoney(s.amount) }}
                   </span>
                 </div>
               </div>
-              <div v-if="!isArchived && canManageExpense(e)" class="entry-actions">
-                <button v-if="canEditExpense(e)" class="icon-btn" title="Редагувати" @click="openEditExpense(e)">✏️</button>
-                <button class="icon-btn" title="Видалити" :disabled="isDeleting" @click="deleteExpense(e)">🗑️</button>
+              <div v-if="!isArchived && canChangeExpense(e)" class="entry-actions">
+                <button class="icon-btn" title="Редагувати" :disabled="crudDisabled || actionsBusy" @click="openEditExpense(e)">✏️</button>
+                <button class="icon-btn" title="Видалити" :disabled="crudDisabled || actionsBusy" @click="deleteExpense(e)">🗑️</button>
               </div>
             </li>
           </ul>
         </section>
 
-        <button v-if="hasMore" class="load-more" :disabled="isLoadingMore" @click="loadMore">
+        <button v-if="hasMore" class="load-more" :disabled="actionsBusy" @click="loadMore">
           {{ isLoadingMore ? 'Завантаження...' : `Показати ще (${total - contributions.length - expenses.length})` }}
         </button>
       </div>
+
+      <TripTransactions
+        :transactions="transactions"
+        :user-label="userLabel"
+        :owner-id="ownerId"
+        :current-user-id="currentUserId"
+        :loading="isRefreshingFinance"
+        :unavailable="historyUnavailable"
+        :disabled="actionsBusy || !!pending"
+        @reverse="reverseTransaction"
+      />
 
       <!-- модалка внеску -->
       <div v-if="contributionModal" class="modal-overlay" @click.self="closeContributionModal">
@@ -381,7 +576,7 @@ onMounted(loadBudget)
               <button type="button" class="btn-cancel" :disabled="isSavingContribution" @click="closeContributionModal">
                 Скасувати
               </button>
-              <button type="submit" class="btn-save" :disabled="!canSubmitContribution || isSavingContribution">
+              <button type="submit" class="btn-save" :disabled="!canSubmitContribution || crudDisabled || actionsBusy || (contributionModal.record && !canChangeContribution(contributionModal.record))">
                 {{ isSavingContribution ? 'Збереження...' : 'Зберегти' }}
               </button>
             </div>
@@ -392,7 +587,7 @@ onMounted(loadBudget)
       <!-- модалка витрати -->
       <TripExpenseForm
         v-if="showExpenseForm"
-        :members="members"
+        :members="activeMembers"
         :current-user-id="currentUserId"
         :expense="editingExpense"
         :is-saving="isSavingExpense"
@@ -401,16 +596,20 @@ onMounted(loadBudget)
       />
 
       <!-- модалка розрахунків -->
-      <div v-if="showSettlementModal && isSettlementLoading" class="modal-overlay">
-        <div class="settlement-modal">
-          <h3>🧮 Взаєморозрахунки</h3>
-          <p class="settlement-loading">Розрахунок...</p>
-        </div>
-      </div>
       <TripSettlement
-        v-else-if="showSettlementModal && settlement"
+        v-if="showSettlementModal"
         :settlement="settlement"
+        :current-user-id="currentUserId"
+        :owner-id="ownerId"
+        :loading="isRefreshingFinance"
+        :disabled="actionsBusy"
+        :message="financeMessage"
+        :pending="pendingDetails"
+        :blocked="!!pending"
         @close="showSettlementModal = false"
+        @confirm="confirmSettlement"
+        @retry="retryFinanceOperation"
+        @refresh="refreshFinance({ records: true })"
       />
     </template>
   </div>
@@ -475,7 +674,7 @@ onMounted(loadBudget)
   cursor: pointer;
   font-size: 13px;
 }
-.budget-action-btn:hover {
+.budget-action-btn:hover:not(:disabled) {
   background: #35495e;
 }
 .balances-card {
@@ -497,6 +696,7 @@ onMounted(loadBudget)
 }
 .balance-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 6px 0;
@@ -509,15 +709,13 @@ onMounted(loadBudget)
 .balance-name {
   font-weight: bold;
   color: #2c3e50;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .balance-sub {
   color: #7f8c8d;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .balance-net {
   font-weight: bold;
@@ -529,14 +727,23 @@ onMounted(loadBudget)
 .balance-net.negative {
   color: #e74c3c;
 }
-.deleted-note {
+.balance-group h5 {
+  margin: 12px 0 2px;
+  color: #34495e;
+  font-size: 12px;
+}
+.finance-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
   background: #fff8e1;
   border: 1px solid #f1c40f;
   color: #7d6608;
   border-radius: 8px;
   padding: 8px 12px;
   font-size: 12px;
-  margin: 10px 0 0;
+  margin: 0 0 12px;
 }
 .entries-section {
   margin-bottom: 24px;
@@ -678,22 +885,6 @@ onMounted(loadBudget)
   margin: 0 0 14px;
   color: #2c3e50;
 }
-.settlement-modal {
-  background: white;
-  border-radius: 12px;
-  padding: 25px;
-  width: min(460px, 92vw);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
-}
-.settlement-modal h3 {
-  margin: 0 0 10px;
-  color: #2c3e50;
-}
-.settlement-loading {
-  color: #7f8c8d;
-  text-align: center;
-  padding: 12px 0;
-}
 .field {
   display: flex;
   flex-direction: column;
@@ -742,8 +933,18 @@ onMounted(loadBudget)
 .btn-save:hover:not(:disabled) {
   background-color: #35495e;
 }
-.modal-actions button:disabled {
+.modal-actions button:disabled,
+.finance-notice button:disabled,
+.budget-action-btn:disabled {
   opacity: 0.6;
   cursor: default;
+}
+@media (max-width: 560px) {
+  .budget-card { padding: 14px; }
+  .overview-grid { grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); }
+  .balance-sub { flex: 1 0 100%; order: 1; }
+  .balance-net { margin-left: auto; }
+  .entry-title, .entry-meta, .entry-shares { overflow-wrap: anywhere; }
+  .contribution-modal { box-sizing: border-box; }
 }
 </style>

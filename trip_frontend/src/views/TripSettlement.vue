@@ -1,65 +1,117 @@
 <script setup>
-import { computed } from 'vue'
-import { formatMoney } from '../utils/money'
+import { computed, ref, watch } from 'vue'
+import { formatMoney, settlementAmount } from '../utils/money'
 import UserAvatar from '../components/UserAvatar.vue'
 
 const props = defineProps({
-  settlement: { type: Object, required: true }
+  settlement: { type: Object, default: null },
+  currentUserId: { type: Number, required: true },
+  ownerId: { type: Number, default: null },
+  loading: Boolean,
+  disabled: Boolean,
+  blocked: Boolean,
+  pending: { type: Object, default: null },
+  message: { type: String, default: '' },
 })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'confirm', 'retry', 'refresh'])
 
-const payouts = computed(() => props.settlement.bank_payouts || [])
-const transfers = computed(() => props.settlement.transfers || [])
-const isEmpty = computed(() => payouts.value.length === 0 && transfers.value.length === 0)
+const selected = ref(null)
+const amount = ref('')
+const validAmount = computed(() => selected.value && settlementAmount(amount.value, selected.value.amount))
+const person = (user, former, deleted) => ({ user, former, deleted })
+const groups = computed(() => {
+  const rows = [
+    ...(props.settlement?.bank_payouts || []).map(p => ({
+      key: `bank-${p.user.id}`, type: 'bank_payout', from: null,
+      to: person(p.user, p.is_former, p.is_deleted), amount: p.amount,
+    })),
+    ...(props.settlement?.transfers || []).map(t => ({
+      key: `transfer-${t.from_user.id}-${t.to_user.id}`, type: 'repayment',
+      from: person(t.from_user, t.from_is_former, t.from_is_deleted),
+      to: person(t.to_user, t.to_is_former, t.to_is_deleted), amount: t.amount,
+    })),
+  ]
+  const inactive = row => [row.from, row.to].some(p => p?.former || p?.deleted)
+  return [
+    { title: 'Розрахунки з колишніми учасниками або видаленими акаунтами', rows: rows.filter(inactive) },
+    { title: 'Виплати зі спільного банку', rows: rows.filter(row => !inactive(row) && row.type === 'bank_payout') },
+    { title: 'Перекази між учасниками', rows: rows.filter(row => !inactive(row) && row.type === 'repayment') },
+  ].filter(group => group.rows.length)
+})
 
-function usernameOf(user) {
-  return user?.username || 'Видалений користувач'
+watch(() => props.settlement, () => { selected.value = null })
+
+function select(row) {
+  selected.value = row
+  amount.value = row.amount
+}
+
+function submit() {
+  if (!validAmount.value || props.disabled || props.blocked) return
+  const row = selected.value
+  emit('confirm', {
+    type: row.type,
+    from_user_id: row.from?.user.id ?? null,
+    to_user_id: row.to.user.id,
+    amount: validAmount.value,
+    expected_finance_version: props.settlement.finance_version,
+  })
 }
 </script>
 
 <template>
   <div class="modal-overlay" @click.self="emit('close')">
-    <div class="settlement-modal">
-      <h3>🧮 Взаєморозрахунки</h3>
+    <div class="settlement-modal" role="dialog" aria-modal="true" aria-labelledby="settlement-title">
+      <h3 id="settlement-title">🧮 Взаєморозрахунки</h3>
 
-      <div class="bank-balance">
+      <div v-if="settlement" class="bank-balance">
         Залишок у банку: <strong>{{ formatMoney(settlement.bank_balance) }}</strong>
       </div>
 
-      <template v-if="isEmpty">
-        <p class="settlement-empty">🎉 Усі розрахунки вже проведені — ніхто нікому не винен.</p>
-      </template>
+      <div v-if="pending" class="notice" role="status">
+        <p>Результат запиту невідомий: {{ pending.label }}. Повтор надішле той самий запит без створення дубліката.</p>
+        <button type="button" class="btn-save" :disabled="disabled" @click="emit('retry')">Повторити запит</button>
+      </div>
+      <p v-if="message" class="notice" role="status">{{ message }}</p>
+      <p v-if="loading" class="settlement-empty" role="status">Оновлення розрахунків…</p>
+      <p v-else-if="settlement && !groups.length" class="settlement-empty">Немає рекомендованих розрахунків.</p>
 
-      <template v-else>
-        <section v-if="payouts.length" class="settlement-section">
-          <h4>Виплати з банку</h4>
-          <ul class="settlement-list">
-            <li v-for="(p, i) in payouts" :key="'p' + i" class="settlement-row">
-              <UserAvatar :username="p.user?.username" :color="p.user?.avatar_color" :size="26" />
-              <span class="who">{{ usernameOf(p.user) }}</span>
-              <span class="amount plus">+ {{ formatMoney(p.amount) }}</span>
-            </li>
-          </ul>
-        </section>
+      <section v-for="group in groups" :key="group.title" class="settlement-section">
+        <h4>{{ group.title }}</h4>
+        <ul class="settlement-list">
+          <li v-for="row in group.rows" :key="row.key" class="settlement-row">
+            <div class="route">
+              <span v-if="!row.from" class="who">Спільний банк</span>
+              <template v-for="(p, index) in [row.from, row.to]" :key="index">
+                <span v-if="index === 1" class="arrow">→</span>
+                <span v-if="p" class="person">
+                  <UserAvatar :username="p.deleted ? '' : p.user.username" :color="p.user.avatar_color" :size="26" />
+                  <span class="who">{{ p.deleted ? 'Видалений акаунт' : p.user.username }}</span>
+                  <span v-if="p.former && !p.deleted" class="badge">Колишній учасник</span>
+                </span>
+              </template>
+            </div>
+            <strong class="amount">{{ formatMoney(row.amount) }}</strong>
+            <button
+              v-if="(currentUserId === ownerId || currentUserId === row.to.user.id) && selected?.key !== row.key"
+              type="button" class="btn-cancel" :disabled="disabled || blocked" @click="select(row)"
+            >Підтвердити…</button>
 
-        <section v-if="transfers.length" class="settlement-section">
-          <h4>Перекази між учасниками</h4>
-          <ul class="settlement-list">
-            <li v-for="(t, i) in transfers" :key="'t' + i" class="settlement-row transfer">
-              <UserAvatar :username="t.from_user?.username" :color="t.from_user?.avatar_color" :size="26" />
-              <span class="who">{{ usernameOf(t.from_user) }}</span>
-              <span class="arrow">→</span>
-              <UserAvatar :username="t.to_user?.username" :color="t.to_user?.avatar_color" :size="26" />
-              <span class="who">{{ usernameOf(t.to_user) }}</span>
-              <span class="amount">{{ formatMoney(t.amount) }}</span>
-            </li>
-          </ul>
-        </section>
-
-        <p v-if="settlement.deleted_users_note" class="deleted-note">{{ settlement.deleted_users_note }}</p>
-      </template>
+            <form v-if="selected?.key === row.key && !blocked" class="amount-form" @submit.prevent="submit">
+              <label>
+                Сума, ₴
+                <input v-model="amount" type="text" inputmode="decimal" autocomplete="off" :disabled="disabled" />
+              </label>
+              <span v-if="!validAmount" class="hint">Введіть суму від 0,01 до {{ formatMoney(row.amount) }}, до двох знаків після коми.</span>
+              <button type="submit" class="btn-save" :disabled="disabled || !validAmount">Підтвердити розрахунок</button>
+              <button type="button" class="btn-cancel" :disabled="disabled" @click="selected = null">Назад</button>
+            </form>
+          </li>
+        </ul>
+      </section>
 
       <div class="modal-actions">
+        <button type="button" class="btn-cancel" :disabled="disabled" @click="emit('refresh')">Оновити дані</button>
         <button type="button" class="btn-cancel" @click="emit('close')">Закрити</button>
       </div>
     </div>
@@ -80,7 +132,8 @@ function usernameOf(user) {
   background: white;
   border-radius: 12px;
   padding: 25px;
-  width: min(460px, 92vw);
+  box-sizing: border-box;
+  width: min(620px, 94vw);
   max-height: 88vh;
   overflow-y: auto;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
@@ -119,6 +172,7 @@ function usernameOf(user) {
 .settlement-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 7px 0;
   border-bottom: 1px solid #f2f4f6;
@@ -130,6 +184,20 @@ function usernameOf(user) {
 .who {
   font-weight: bold;
   color: #2c3e50;
+  overflow-wrap: anywhere;
+}
+.route, .person {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.badge {
+  background: #f1f2f6;
+  border-radius: 8px;
+  padding: 2px 6px;
+  font-size: 11px;
 }
 .arrow {
   color: #95a5a6;
@@ -140,10 +208,7 @@ function usernameOf(user) {
   color: #2c3e50;
   white-space: nowrap;
 }
-.amount.plus {
-  color: #27ae60;
-}
-.deleted-note {
+.notice {
   background: #fff8e1;
   border: 1px solid #f1c40f;
   color: #7d6608;
@@ -151,13 +216,38 @@ function usernameOf(user) {
   padding: 9px 12px;
   font-size: 12px;
 }
+.notice p { margin: 0 0 8px; }
+.amount-form {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  background: #f5f7fa;
+  border-radius: 8px;
+  padding: 8px;
+}
+.amount-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.amount-form input {
+  width: 8rem;
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid #ccc;
+  border-radius: 5px;
+}
+.hint { flex-basis: 100%; color: #7d6608; font-size: 12px; }
 .modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   margin-top: 16px;
 }
-.btn-cancel {
+.btn-cancel, .btn-save {
   background: #ecf0f1;
   color: #34495e;
   border: none;
@@ -166,6 +256,9 @@ function usernameOf(user) {
   cursor: pointer;
   font-weight: bold;
 }
+.btn-save { background: #42b883; color: white; }
+.btn-save:hover:not(:disabled) { background: #35495e; }
+.btn-cancel:disabled, .btn-save:disabled { opacity: 0.6; cursor: default; }
 .btn-cancel:hover:not(:disabled) {
   background: #dde3e7;
 }

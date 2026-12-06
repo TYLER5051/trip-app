@@ -645,7 +645,7 @@ onMounted(loadTrip)
       
       <!-- плашка архіву: режим перегляду -->
       <div v-if="isArchived" class="archive-banner">
-        📦 Поїздка в архіві — режим перегляду. Зміни недоступні.
+        📦 Поїздка в архіві. Внески та витрати доступні лише для перегляду, але розрахунки можна підтверджувати й скасовувати за наявності прав.
       </div>
 
       <!-- header -->
@@ -752,6 +752,7 @@ onMounted(loadTrip)
 
       <div v-else-if="activeTab === 'budget'">
         <TripBudget
+          :key="`${tripId}:${currentUserId}`"
           :trip-id="Number(tripId)"
           :members="members"
           :current-user-id="currentUserId"

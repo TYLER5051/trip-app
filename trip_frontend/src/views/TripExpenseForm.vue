@@ -73,8 +73,9 @@ const canSave = computed(() => {
     checkedRows.value.length > 0 &&
     checkedRows.value.every(r => Number(r.amount) > 0) &&
     Math.abs(remainder.value) < 0.005
-  const validPayer = paidFromPool.value || Number(paidByUserId.value) > 0
-  return validName && validAmount && validShares && validPayer
+  const validPayer = paidFromPool.value || props.members.some(member => member.id === paidByUserId.value)
+  return validName && validAmount && validShares && validPayer &&
+    checkedRows.value.every(row => props.members.some(member => member.id === row.user_id))
 })
 
 // Порівну: залишок від ділення додаємо першим учасникам, щоб сума часток точно сходилася.
