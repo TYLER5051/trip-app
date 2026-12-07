@@ -4,13 +4,13 @@ from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import delete, func, select
 from database import get_db
-from deps import get_current_user, user_is_member, get_owned_trip, ensure_active_trip
+from deps import get_current_user, user_is_member, get_owned_trip, ensure_active_trip, lock_user, ensure_trip_access
 from rate_limit import limiter
 from activity_log import log_activity
+from finance import lock_trip, bump_finance_version, has_financial_history
 import models, schemas
 import secrets
 router = APIRouter(prefix="/trips")
-
 
 @router.get("/{trip_id}/invite", response_model=schemas.InviteTokenResponse)
 @limiter.limit("60/minute")
@@ -45,11 +45,17 @@ def join_by_invite_token(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    current_user = lock_user(db, current_user)
+
     trip = db.query(models.Trip).filter(models.Trip.invite_token == token).first()
     if trip is None or (trip.invite_expires_at is not None and trip.invite_expires_at < datetime.now(timezone.utc)):
         raise HTTPException(status_code=404, detail="Інвайт-токен недійсний")
 
+    lock_trip(db, trip)
     ensure_active_trip(trip)
+
+    if trip.invite_token != token or (trip.invite_expires_at is not None and trip.invite_expires_at < datetime.now(timezone.utc)):
+        raise HTTPException(status_code=404, detail="Інвайт-токен недійсний")
 
     if trip.owner_id == current_user.id:
         raise HTTPException(status_code=400, detail="Ви вже є організатором цієї поїздки")
@@ -57,14 +63,18 @@ def join_by_invite_token(
     if user_is_member(db, trip, current_user.id):
         raise HTTPException(status_code=400, detail="Ви вже приєдналися до цієї поїздки")
 
+    financial_history = has_financial_history(db, trip.id, current_user.id)
+
     try:
         trip.participants.append(current_user)
+        if financial_history:
+            bump_finance_version(trip)
         log_activity(db, trip.id, current_user.id, "participant_joined", {"username": current_user.username})
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Ви вже є учасником цієї поїздки")
-    
+
     return {
         "message": "Ви приєдналися до поїздки",
         "trip_id": trip.id,
@@ -115,28 +125,37 @@ def remove_participant(
     trip_id: int,
     user_id: int,
     db: Session = Depends(get_db),
-    trip: models.Trip = Depends(get_owned_trip)
+    trip: models.Trip = Depends(get_owned_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
     ensure_active_trip(trip)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор має доступ")
+
     user_to_remove = db.get(models.User, user_id)
     if not user_to_remove or not user_is_member(db, trip, user_to_remove.id):
         raise HTTPException(status_code=404, detail="Учасника не знайдено в цій поїздці")
 
-    db.execute(
-        delete(models.trip_users).where(
-            models.trip_users.c.trip_id == trip.id,
-            models.trip_users.c.user_id == user_to_remove.id,
-        )
-    )
-    db.execute(
-        delete(models.item_assignments).where(
-            models.item_assignments.c.user_id == user_to_remove.id,
-            models.item_assignments.c.item_id.in_(
-                select(models.Item.id).where(models.Item.trip_id == trip.id)
-            ),
-        )
-    )
     try:
+        db.execute(
+            delete(models.trip_users).where(
+                models.trip_users.c.trip_id == trip.id,
+                models.trip_users.c.user_id == user_to_remove.id,
+            )
+        )
+        db.execute(
+            delete(models.item_assignments).where(
+                models.item_assignments.c.user_id == user_to_remove.id,
+                models.item_assignments.c.item_id.in_(
+                    select(models.Item.id).where(models.Item.trip_id == trip.id)
+                ),
+            )
+        )
+
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -157,27 +176,32 @@ def leave_trip(
     if trip is None:
         raise HTTPException(status_code=404, detail="Поїздку не знайдено")
 
+    lock_trip(db, trip)
+
+    if trip.owner_id == current_user.id:
+        raise HTTPException(status_code=400, detail="Організатор повинен передати права іншому учаснику перед виходом із поїздки")
+
     if not user_is_member(db, trip, current_user.id):
         raise HTTPException(status_code=400, detail="Ви не є учасником цієї поїздки")
 
-    if trip.owner_id == current_user.id:
-        raise HTTPException(status_code=400, detail="Організатор не може вийти, він може лише видалити поїздку")
-
-    db.execute(
-        delete(models.trip_users).where(
-            models.trip_users.c.trip_id == trip.id,
-            models.trip_users.c.user_id == current_user.id,
-        )
-    )
-    db.execute(
-        delete(models.item_assignments).where(
-            models.item_assignments.c.user_id == current_user.id,
-            models.item_assignments.c.item_id.in_(
-                select(models.Item.id).where(models.Item.trip_id == trip.id)
-            ),
-        )
-    )
+    ensure_trip_access(db, trip, current_user)
     try:
+        db.execute(
+            delete(models.trip_users).where(
+                models.trip_users.c.trip_id == trip.id,
+                models.trip_users.c.user_id == current_user.id,
+            )
+        )
+        db.execute(
+            delete(models.item_assignments).where(
+                models.item_assignments.c.user_id == current_user.id,
+                models.item_assignments.c.item_id.in_(
+                    select(models.Item.id).where(models.Item.trip_id == trip.id)
+                ),
+            )
+        )
+
+        bump_finance_version(trip)
         db.commit()
     except IntegrityError:
         db.rollback()

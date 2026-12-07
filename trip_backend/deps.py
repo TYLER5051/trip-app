@@ -4,6 +4,7 @@ from jose import JWTError, jwt
 from sqlalchemy.orm import Session, selectinload
 
 from database import get_db
+from finance import lock_trip
 import auth
 import models
 
@@ -16,7 +17,7 @@ _ITEM_LOAD_OPTIONS = (
 )
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme), 
+    token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ):
     """Повертає авторизованого користувача або 401."""
@@ -34,7 +35,10 @@ def get_current_user(
     except (JWTError, TypeError, ValueError):
         raise credentials_exception
 
-    user = db.query(models.User).filter(models.User.id == user_id).first()
+    user = db.query(models.User).filter(
+        models.User.id == user_id,
+        models.User.is_deleted.is_(False)
+    ).first()
     if user is None:
         raise credentials_exception
     if payload.get("ver") != user.token_version:
@@ -42,8 +46,8 @@ def get_current_user(
     return user
 
 def user_is_member(
-    db: Session, 
-    trip, 
+    db: Session,
+    trip,
     user_id: int
 ) -> bool:
     """Чи є user_id учасником trip — EXISTS по асоціативній таблиці,
@@ -58,9 +62,29 @@ def user_is_member(
         is not None
     )
 
+def ensure_trip_access(
+    db: Session,
+    trip: models.Trip,
+    current_user: models.User
+):
+    expected_version = current_user.token_version
+    user_state = db.query(
+        models.User.is_deleted, models.User.token_version
+    ).filter(models.User.id == current_user.id).first()
+
+    if user_state is None or user_state.token_version != expected_version or user_state.is_deleted:
+        raise HTTPException(
+            status_code=401,
+            detail="Не вдалося підтвердити авторизацію",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
+        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
+
 def get_accessible_trip(
-    trip_id: int, 
-    db: Session = Depends(get_db), 
+    trip_id: int,
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
     trip = db.query(models.Trip).options(
@@ -71,8 +95,7 @@ def get_accessible_trip(
     if trip is None:
         raise HTTPException(status_code=404, detail="Поїздку не знайдено")
 
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
+    ensure_trip_access(db, trip, current_user)
 
     return trip
 
@@ -117,14 +140,59 @@ def get_trip_item(
     current_user: models.User,
     for_update: bool = False
 ) -> tuple[models.Item, models.Trip]:
-    if for_update:
-        item = db.query(models.Item).filter(models.Item.id == item_id).with_for_update().first()
-    else:
-        item = db.get(models.Item, item_id)
-
+    item = db.get(models.Item, item_id)
     if not item:
         raise HTTPException(status_code=404, detail="Річ не знайдено")
 
     trip = get_accessible_trip(item.trip_id, db, current_user)
 
+    if for_update:
+        lock_trip(db, trip)
+        ensure_trip_access(db, trip, current_user)
+
+        item = db.query(models.Item).filter(
+            models.Item.id == item_id,
+            models.Item.trip_id == trip.id
+        ).populate_existing().with_for_update().first()
+
+        if not item:
+            raise HTTPException(status_code=404, detail="Річ не знайдено")
+
     return (item, trip)
+
+def lock_user(
+    db: Session,
+    user: models.User,
+    status_code: int = 401,
+    check_token_version: bool = True
+) -> models.User:
+    expected_version = user.token_version
+
+    u = (
+        db.query(models.User)
+        .filter(models.User.id == user.id)
+        .populate_existing()
+        .with_for_update(key_share=True)
+        .first()
+    )
+
+    if u is None or u.is_deleted:
+        if status_code == 401:
+            raise HTTPException(
+                status_code=401,
+                detail="Не вдалося підтвердити авторизацію",
+                headers={"WWW-Authenticate": "Bearer"}
+            )
+        raise HTTPException(
+            status_code=status_code,
+            detail="Користувача не знайдено"
+        )
+
+    if check_token_version and expected_version != u.token_version:
+        raise HTTPException(
+            status_code=401,
+            detail="Версія токена застаріла",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    return u

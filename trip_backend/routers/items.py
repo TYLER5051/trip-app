@@ -1,11 +1,12 @@
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Depends, Query, Body, Request
 from sqlalchemy import func
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from database import get_db
-from deps import get_current_user, user_is_member, ensure_active_trip, get_trip_item, reload_item
+from deps import get_current_user, ensure_active_trip, get_trip_item, reload_item, get_accessible_trip, ensure_trip_access
 from activity_log import log_activity
+from finance import lock_trip
 from rate_limit import limiter
 import models, schemas
 
@@ -15,17 +16,14 @@ router = APIRouter(prefix="/items")
 @limiter.limit("100/minute")
 def create_item(
     request: Request,
-    item: schemas.ItemCreate, 
-    db: Session = Depends(get_db), 
+    item: schemas.ItemCreate,
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    trip = db.get(models.Trip, item.trip_id)
-    if trip is None:
-        raise HTTPException(status_code=404, detail="Поїздку не знайдено")
+    trip = get_accessible_trip(item.trip_id, db, current_user)
 
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
     ensure_active_trip(trip)
 
     category = db.get(models.Category, item.category_id)
@@ -75,10 +73,6 @@ def update_item(
     current_user: models.User = Depends(get_current_user)
 ):
     item, trip = get_trip_item(item_id, db, current_user, for_update=True)
-
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-
     ensure_active_trip(trip)
 
     content_changed = any(
@@ -163,10 +157,6 @@ def assign_item(
     current_user: models.User = Depends(get_current_user),
 ):
     item, trip = get_trip_item(item_id, db, current_user, for_update=True)
-
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-
     ensure_active_trip(trip)
 
     requested_quantity = assign_request.quantity if assign_request else 1
@@ -205,7 +195,7 @@ def assign_item(
             raise HTTPException(status_code=404, detail="Річ не знайдено")
         else:
             raise HTTPException(status_code=400, detail="Ви вже взяли цю річ")
-        
+
     return reload_item(item_id, db)
 
 @router.delete("/{item_id}/assign", response_model=schemas.ItemResponse)
@@ -218,10 +208,6 @@ def unassign_item(
     current_user: models.User = Depends(get_current_user),
 ):
     item, trip = get_trip_item(item_id, db, current_user, for_update=True)
-
-    if trip.owner_id != current_user.id and not user_is_member(db, trip, current_user.id):
-        raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-
     ensure_active_trip(trip)
 
     if user_id is not None:
@@ -253,24 +239,21 @@ def unassign_item(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Не вдалося зняти позначку. Спробуйте ще раз")
-    
+
     return reload_item(item_id, db)
 
 @router.delete("/{item_id}")
 @limiter.limit("100/minute")
 def delete_item(
     request: Request,
-    item_id: int, 
-    db: Session = Depends(get_db), 
+    item_id: int,
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
     item, trip = get_trip_item(item_id, db, current_user, for_update=True)
 
-    if trip.owner_id != current_user.id:
-        if not user_is_member(db, trip, current_user.id):
-            raise HTTPException(status_code=403, detail="Ви не є учасником цієї поїздки")
-        if item.created_by_id != current_user.id:
-            raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні речі (створені вами)")
+    if trip.owner_id != current_user.id and item.created_by_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Ви можете видаляти лише власні речі (створені вами)")
 
     if item.is_critical:
         raise HTTPException(
@@ -294,5 +277,5 @@ def delete_item(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Річ видаляється іншим користувачем, спробуйте ще раз")
-    
+
     return {"message": f"Річ '{item.name}' видалена"}

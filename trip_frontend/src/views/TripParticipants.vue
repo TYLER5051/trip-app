@@ -1,6 +1,7 @@
 <script setup>
 
 import UserAvatar from '../components/UserAvatar.vue'
+import { displayUsername, isDeletedUsername } from '../utils/userDisplay'
 
 defineProps({
   participants: { type: Array, required: true },
@@ -19,14 +20,15 @@ const emit = defineEmits(['remove', 'transfer'])
       <li v-for="participant in participants" :key="participant.id">
         <UserAvatar
           :username="participant.username"
+          :user-id="participant.id"
           :color="participant.avatar_color"
           :size="24"
         />
-        <span>{{ participant.username }}</span>
+        <span>{{ displayUsername(participant.username) }}</span>
         
         <!-- Передача прав організатора (Тільки для організатора, не в архіві) -->
         <button 
-          v-if="ownerId === currentUserId && !isArchived"
+          v-if="ownerId === currentUserId && !isArchived && !isDeletedUsername(participant.username)"
           @click="emit('transfer', participant.id)"
           class="transfer-participant-btn"
           title="Передати права організатора"
@@ -35,7 +37,7 @@ const emit = defineEmits(['remove', 'transfer'])
         </button>
         <!-- Кнопка видалення учасника (Тільки для організатора, не в архіві) -->
         <button 
-          v-if="ownerId === currentUserId && !isArchived"
+          v-if="ownerId === currentUserId && !isArchived && !isDeletedUsername(participant.username)"
           @click="emit('remove', participant.id)"
           class="remove-participant-btn"
           title="Видалити учасника"

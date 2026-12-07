@@ -52,7 +52,7 @@ def test_delete_requires_correct_password(client, auth_headers):
     assert client.get("/users/me", headers=headers).status_code == 200
 
 
-def test_owner_delete_cascades_trips(client, auth_headers):
+def test_owner_delete_requires_transfer(client, auth_headers):
     org = auth_headers("org")
     guest = auth_headers("guest")
     trip = create_trip(client, org, "Власна поїздка")
@@ -60,16 +60,20 @@ def test_owner_delete_cascades_trips(client, auth_headers):
     # гість бере річ орга
     add_item(client, org, trip["id"], "Палатка", assign_headers=guest)
 
-    r = del_me(client, org)
-    assert r.status_code == 200, r.text
+    # поки є активний учасник — видалення організатора заблоковане
+    assert del_me(client, org).status_code == 409
+
+    # після передачі прав видалення дозволено, поїздка збережена
+    guest_id = client.get("/users/me", headers=guest).json()["id"]
+    t = client.patch(f"/trips/{trip['id']}/transfer-owner", json={"new_owner_id": guest_id}, headers=org)
+    assert t.status_code == 200, t.text
+    assert del_me(client, org).status_code == 200
 
     # стара сесія й логін недійсні
     assert client.get("/users/me", headers=org).status_code == 401
     assert client.post("/login", data={"username": "org", "password": "password123"}).status_code == 401
-    # поїздка пішла разом із власником (у гостя більше немає поїздок)
-    assert client.get("/trips/", headers=guest).json()["total"] == 0
-
-
+    # поїздка збережена у нового власника
+    assert client.get("/trips/", headers=guest).json()["total"] == 1
 def test_participant_delete_cleans_foreign_trip(client, auth_headers):
     org = auth_headers("org")
     user = auth_headers("user")
@@ -86,6 +90,7 @@ def test_participant_delete_cleans_foreign_trip(client, auth_headers):
     assert client.post(f"/items/{org_item_id}/assign", headers=user).status_code == 200
     assert client.post(f"/items/{user_item_id}/assign", headers=org).status_code == 200
 
+    user_id = client.get("/users/me", headers=user).json()["id"]
     assert del_me(client, user).status_code == 200
 
     trip_data = client.get(f"/trips/{trip['id']}", headers=org).json()
@@ -94,8 +99,9 @@ def test_participant_delete_cleans_foreign_trip(client, auth_headers):
     items = client.get(f"/trips/{trip['id']}/items/", headers=org).json()["items"]
     palatka = next(i for i in items if i["id"] == user_item_id)
     piltka = next(i for i in items if i["id"] == org_item_id)
-    # річ, яку створив user, лишилась, але created_by став null
-    assert palatka["created_by"] is None
+    # річ, яку створив user, лишилась; created_by — посилання на анонімізованого юзера
+    assert palatka["created_by"]["id"] == user_id
+    assert palatka["created_by"]["username"].startswith("deleted_")
     # річ, яку брав user, звільнилась
     assert piltka["assignments"] == []
 

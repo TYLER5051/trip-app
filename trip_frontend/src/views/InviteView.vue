@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
@@ -7,18 +7,22 @@ import api from '../services/api'
 const route = useRoute()
 const router = useRouter()
 
-const token = route.params.token
 const errorMessage = ref('')
 
-onMounted(async () => {
+watch(() => route.params.token, async (token, _, onCleanup) => {
+  if (!token) return
+  let active = true
+  onCleanup(() => { active = false })
+  errorMessage.value = ''
   try {
     const data = await api.post(`/trips/invite/${token}`)
+    if (!active) return
     toast.success(`Ви приєдналися до поїздки «${data.title}»!`)
-    router.replace(`/trips/${data.trip_id}`)
+    await router.replace({ name: 'TripDetail', params: { id: data.trip_id } })
   } catch (error) {
-    errorMessage.value = error.message
+    if (active) errorMessage.value = error.message
   }
-})
+}, { immediate: true })
 </script>
 
 <template>

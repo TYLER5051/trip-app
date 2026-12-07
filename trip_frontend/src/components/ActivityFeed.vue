@@ -2,6 +2,8 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import api from '../services/api'
 import UserAvatar from './UserAvatar.vue'
+import { formatMoney } from '../utils/money'
+import { displayUser } from '../utils/userDisplay'
 
 const props = defineProps({
   // Без tripId — стрічка профілю (/users/me/activities), з tripId — стрічка поїздки.
@@ -72,6 +74,18 @@ function actionText(act) {
       return `створив поїздку ${quote(d.title)}`
     case 'participant_joined':
       return 'приєднався до поїздки'
+    case 'contribution_added':
+      return `вніс у банк ${formatMoney(d.amount)}`
+    case 'contribution_updated':
+      return `змінив внесок на ${formatMoney(d.amount)}`
+    case 'contribution_deleted':
+      return `скасував внесок ${formatMoney(d.amount)}`
+    case 'expense_added':
+      return `додав витрату ${quote(d.name)} на ${formatMoney(d.amount)}`
+    case 'expense_updated':
+      return `змінив витрату ${quote(d.name)} — тепер ${formatMoney(d.amount)}`
+    case 'expense_deleted':
+      return `видалив витрату ${quote(d.name)} (${formatMoney(d.amount)})`
     default:
       return act.action
   }
@@ -130,11 +144,13 @@ watch(() => props.refreshKey, () => fetchFeed())
         <li v-for="act in items" :key="act.id" class="feed-item">
           <UserAvatar
             :username="act.actor?.username"
+            :user-id="act.actor?.id"
             :color="act.actor?.avatar_color"
             :size="28"
+            :is-deleted="!act.actor"
           />
           <div class="feed-text">
-            <span class="feed-actor">{{ act.actor?.username || 'Видалений користувач' }}</span>
+            <span class="feed-actor">{{ displayUser(act.actor) }}</span>
             {{ actionText(act) }}
             <router-link
               v-if="showTripTitle"

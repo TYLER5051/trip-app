@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
 import UserAvatar from './UserAvatar.vue'
+import { displayUsername } from '../utils/userDisplay'
 
 const props = defineProps({
   trip: { type: Object, required: true }
@@ -37,10 +38,11 @@ const tripDates = computed(() => {
         <span class="owner-inline">
           <UserAvatar
             :username="trip.owner.username"
+            :user-id="trip.owner.id"
             :color="trip.owner.avatar_color"
             :size="22"
           />
-          Організатор: <strong>{{ trip.owner.username }}</strong>
+          Організатор: <strong>{{ displayUsername(trip.owner.username) }}</strong>
         </span>
       </p>
       <p class="participants">

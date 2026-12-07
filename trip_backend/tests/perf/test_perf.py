@@ -1,10 +1,10 @@
 """
-Блок 2: регресії продуктивності/цілісності даних.
+Регресії продуктивності/цілісності даних.
 
-  P1 — після expire_on_commit=False: PATCH /trips/{id}/transfer-owner і
-       PATCH /trips/{id} повертають свіжі дані (нового власника, оновлену назву).
-  P2 — видалення поїздки з речами/категоріями/призначеннями не залишає
-       «сирітських» записів у items, categories, item_assignments, trip_users.
+  - після expire_on_commit=False: PATCH /trips/{id}/transfer-owner і
+    PATCH /trips/{id} повертають свіжі дані (нового власника, оновлену назву);
+  - видалення поїздки з речами/категоріями/призначеннями не залишає
+    «сирітських» записів у items, categories, item_assignments, trip_users.
 """
 from sqlalchemy import text, bindparam
 
@@ -54,7 +54,7 @@ def _count(conn, sql, **params):
     return conn.execute(stmt, params).scalar()
 
 def test_transfer_owner_response_bears_new_owner(client, auth_headers):
-    """Регресія: після cmimi власника відповідь PATCH має показувати вже
+    """Регресія: після зміни власника відповідь PATCH має показувати вже
     НОВОГО власника (owner), а старого — у списку учасників."""
     data = _setup_full_trip(client, auth_headers)
     trip_id, org, part = data["trip_id"], data["org"], data["part"]
@@ -96,11 +96,23 @@ def test_update_trip_response_fresh_after_commit(client, auth_headers):
     assert body["owner"] is not None, "owner не мав загубитися після commit"
 
 def test_delete_trip_cascades_everything(client, auth_headers):
-    """Видалення поїздки з каскадними FK (P2) не залишає сиріт."""
+    """Видалення поїздки з каскадними FK не залишає сиріт.
+
+    поїздку з активними учасниками видалити не можна (409);
+    попередньо звільняємо учасника (фінзаписів у нього немає - removal
+    дозволений), і лише тоді видаляємо поїздку."""
+
     data = _setup_full_trip(client, auth_headers)
     trip_id = data["trip_id"]
     cat_ids = data["cat_ids"]
     item_ids = data["item_ids"]
+
+    r = client.delete(f"/trips/{trip_id}", headers=data["org"])
+    assert r.status_code == 409, r.text
+
+    part_id = client.get("/users/me", headers=data["part"]).json()["id"]
+    r = client.delete(f"/trips/{trip_id}/participants/{part_id}", headers=data["org"])
+    assert r.status_code == 200, r.text
 
     r = client.delete(f"/trips/{trip_id}", headers=data["org"])
     assert r.status_code == 200, r.text

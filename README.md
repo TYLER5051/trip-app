@@ -20,6 +20,7 @@ trip_app/
 │   ├── schemas.py         # Pydantic schemas
 │   ├── auth.py            # JWT + bcrypt
 │   ├── docker-compose.yaml# db + pgadmin
+│   ├── init.sql          # auto-creates test_trip_db on first PostgreSQL init
 │   └── .env.example       # copy to .env
 └── trip_frontend/         # Vue 3 + Vite
     ├── src/services/api.js
@@ -38,6 +39,9 @@ python -c "import secrets; print(secrets.token_urlsafe(64))"
 
 docker compose up -d db          # PostgreSQL on :5432
 docker compose up -d pgadmin     # optional, on :5050
+
+# On the first run with an empty volume, PostgreSQL auto-creates the main DB
+# (POSTGRES_DB) and the test DB (test_trip_db) via init.sql.
 
 python -m venv venv
 source venv/Scripts/activate     # Windows: venv\Scripts\activate.bat
@@ -67,6 +71,18 @@ Interactive docs: <http://localhost:8000/docs>
 `POST /register` · `POST /login` · `GET/POST /trips/` · `GET/DELETE /trips/{id}` ·
 categories · items · participants. All endpoints except `/register` and `/login`
 require `Authorization: Bearer <token>`.
+
+## Testing
+
+```bash
+cd trip_backend
+# .env must contain TEST_DATABASE_URL pointing to test_trip_db
+venv/Scripts/python -m pytest tests -q
+```
+
+- Tests run against a dedicated DB `test_trip_db` (never the dev DB `trip_db`).
+- `test_trip_db` is auto-created by `init.sql` on the first PostgreSQL init.
+- To reset the whole environment (drops all data, including dev DB): `docker compose down -v && docker compose up -d db`.
 
 ## Security notes
 

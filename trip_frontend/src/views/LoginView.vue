@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import auth from '../stores/auth'
+import { displayUsername } from '../utils/userDisplay'
 
 const route = useRoute()
 const router = useRouter()
@@ -102,7 +103,7 @@ const submitForm = async () => {
     <div v-if="previewTrip" class="trip-preview-card">
       <div class="preview-icon">🌍</div>
       <h3>Це поїздка «{{ previewTrip.title }}»</h3>
-      <p v-if="previewTrip.owner">Організатор: <strong>{{ previewTrip.owner.username }}</strong></p>
+      <p v-if="previewTrip.owner">Організатор: <strong>{{ displayUsername(previewTrip.owner.username) }}</strong></p>
       <p>Учасників: {{ previewTrip.participants_count }} · Речей: {{ previewTrip.items_count }}</p>
       <p class="preview-hint">Увійди або зареєструйся, щоб приєднатися!</p>
     </div>

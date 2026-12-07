@@ -26,7 +26,7 @@ def _item_payload(trip_id, cat_id, **overrides):
     return payload
 
 
-# ---- C1: порядок перевірок прав у delete_item ----
+# ---- порядок перевірок прав у delete_item ----
 
 def test_outsider_delete_critical_item_gets_403_not_400(client, auth_headers):
     """Сторонній користувач НЕ має змоги за статусом 400 дізнатися,
@@ -67,7 +67,7 @@ def test_owner_still_cannot_delete_critical_item(client, auth_headers):
     assert r.status_code == 400, r.text
 
 
-# ---- C2 / M5: валідація реєстрації ----
+# ---- валідація реєстрації ----
 
 @pytest.mark.parametrize("bad_username", ["ab", "a b", "bad user!", "user🙂", "x" * 31])
 def test_register_invalid_username_rejected(client, bad_username):
@@ -87,7 +87,7 @@ def test_register_valid_username_with_dash_underscore_ok(client):
     assert r.status_code == 200, r.text
 
 
-# ---- C3: межі quantity (схема + рівень БД) ----
+# ---- межі quantity (схема + рівень БД) ----
 
 def test_create_item_quantity_above_1000_rejected(client, auth_headers):
     org = auth_headers("owner_c3")
@@ -159,7 +159,7 @@ def test_db_rejects_assignment_quantity_below_one(client, auth_headers):
             db.rollback()
 
 
-# ---- C5 / M10: /login повертає username; /logout інвалідує токен ----
+# ---- /login повертає username; /logout інвалідує токен ----
 
 def test_login_response_contains_username(client):
     client.post("/register", json={"username": "carol", "password": COMMON_PASSWORD})

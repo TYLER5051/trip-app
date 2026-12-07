@@ -92,14 +92,14 @@ function formatApiError(status, data) {
 //  - на 401 автоматично розлогінює і перекидає на /login (окрім "public" ендпоінтів,
 //    де 401 означає просто невірні дані, напр. на /login);
 //  - помилки бекенду перетворює в зручний Error з текстом з detail.
-async function request(endpoint, { method = 'GET', body, headers = {}, form = false, public: isPublic = false } = {}) {
+async function request(endpoint, { method = 'GET', body, headers = {}, form = false, public: isPublic = false, signal } = {}) {
   const token = localStorage.getItem('access_token')
 
   const finalHeaders = { ...headers }
   if (!form) finalHeaders['Content-Type'] = 'application/json'
   if (token) finalHeaders['Authorization'] = `Bearer ${token}`
 
-  const options = { method, headers: finalHeaders }
+  const options = { method, headers: finalHeaders, signal }
   if (body !== undefined) {
     options.body = form ? body : JSON.stringify(body)
   }
@@ -135,7 +135,7 @@ async function request(endpoint, { method = 'GET', body, headers = {}, form = fa
 
 export default {
   get: (endpoint) => request(endpoint),
-  post: (endpoint, body) => request(endpoint, { method: 'POST', body }),
+  post: (endpoint, body, { signal } = {}) => request(endpoint, { method: 'POST', body, signal }),
   patch: (endpoint, body) => request(endpoint, { method: 'PATCH', body }),
   delete: (endpoint, body) => request(endpoint, { method: 'DELETE', body }),
   // /login приймає дані у форматі x-www-form-urlencoded (OAuth2), тому form: true.
