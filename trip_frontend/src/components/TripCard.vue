@@ -38,6 +38,7 @@ const tripDates = computed(() => {
         <span class="owner-inline">
           <UserAvatar
             :username="trip.owner.username"
+            :user-id="trip.owner.id"
             :color="trip.owner.avatar_color"
             :size="22"
           />

@@ -20,6 +20,7 @@ const emit = defineEmits(['remove', 'transfer'])
       <li v-for="participant in participants" :key="participant.id">
         <UserAvatar
           :username="participant.username"
+          :user-id="participant.id"
           :color="participant.avatar_color"
           :size="24"
         />

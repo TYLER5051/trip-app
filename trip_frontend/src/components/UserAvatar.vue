@@ -5,6 +5,7 @@ import { isDeletedUsername } from '../utils/userDisplay'
 
 const props = defineProps({
   username: { type: String, required: false, default: '' },
+  userId: { type: Number, default: null },
   color: { type: String, required: false, default: null },
   size: { type: Number, required: false, default: 40 },
   isDeleted: Boolean
@@ -12,7 +13,7 @@ const props = defineProps({
 
 const deleted = computed(() => props.isDeleted || isDeletedUsername(props.username))
 const letter = computed(() => (deleted.value ? '?' : (props.username?.[0] || '?').toUpperCase()))
-const background = computed(() => deleted.value ? '#7f8c8d' : avatarBackground(props.color, props.username))
+const background = computed(() => deleted.value ? '#7f8c8d' : avatarBackground(props.color, props.username, props.userId))
 </script>
 
 <template>

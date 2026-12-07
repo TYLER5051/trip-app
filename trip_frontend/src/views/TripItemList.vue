@@ -1,7 +1,7 @@
 <script setup>
 import { ref, nextTick, computed } from 'vue'
 import UserAvatar from '../components/UserAvatar.vue'
-import { displayUsername } from '../utils/userDisplay'
+import { displayUser } from '../utils/userDisplay'
 
 const props = defineProps({
   groupedItems: { type: Object, required: true },
@@ -394,27 +394,28 @@ const onDropOnCategory = (categoryName) => {
                   :key="a.user.id"
                   class="unassign-inline-btn"
                   :disabled="hasPendingRequest"
-                  :title="`Зняти річ із ${displayUsername(a.user.username)}`"
+                  :title="`Зняти річ із ${displayUser(a.user)}`"
                   @click="handleUnassignOther(item, a.user)"
-                >Зняти: {{ displayUsername(a.user.username) }}</button>
+                >Зняти: {{ displayUser(a.user) }}</button>
               </span>
 
               <span v-if="item.created_by" class="creator-badge">
                 <UserAvatar
                   :username="item.created_by.username"
+                  :user-id="item.created_by.id"
                   :color="item.created_by.avatar_color"
                   :size="18"
                 />
-                Автор: {{ displayUsername(item.created_by.username) }}
+                Автор: {{ displayUser(item.created_by) }}
               </span>
               <span
                 v-for="a in item.assignments"
                 :key="a.user.id"
                 class="assignee-badge"
-                :title="a.user.id === currentUserId ? 'Ви взяли цю річ' : `Цю річ взяв ${displayUsername(a.user.username)}`"
+                :title="a.user.id === currentUserId ? 'Ви взяли цю річ' : `Цю річ взяв ${displayUser(a.user)}`"
               >
-                <UserAvatar :username="a.user.username" :color="a.user.avatar_color" :size="18" />
-                ✓ {{ displayUsername(a.user.username) }}<span v-if="a.quantity > 1" class="assignee-qty">×{{ a.quantity }}</span>
+                <UserAvatar :username="a.user.username" :user-id="a.user.id" :color="a.user.avatar_color" :size="18" />
+                ✓ {{ displayUser(a.user) }}<span v-if="a.quantity > 1" class="assignee-qty">×{{ a.quantity }}</span>
               </span>
               <span v-if="item.quantity > 1" class="taken-count" :class="{ full: itemFull(item) }">
                 {{ totalAssigned(item) }}/{{ item.quantity }}

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import { formatMoney, toDecimalString } from '../utils/money'
@@ -15,7 +15,8 @@ const props = defineProps({
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, required: false, default: null },
   isArchived: { type: Boolean, default: false },
-  membershipVersion: { type: Number, default: 0 }
+  membershipVersion: { type: Number, default: 0 },
+  refreshMembership: { type: Function, required: true }
 })
 
 const emit = defineEmits(['changed', 'access-changed'])
@@ -38,6 +39,19 @@ const hasMore = computed(() => contributions.value.length + expenses.value.lengt
 const contributionModal = ref(null)
 const showExpenseForm = ref(false)
 const editingExpense = ref(null)
+const editingExpenseMissing = ref(false)
+const expenseMembers = ref([])
+const isSyncingMembers = ref(false)
+const memberSyncError = ref(null)
+const expandedBalances = ref(new Set())
+const balanceDetails = [
+  ['contributed', 'Внески'], ['paid_by_self', 'Особисті оплати'], ['share_costs', 'Частки'],
+  ['bank_payouts', 'Виплати з банку'], ['repayments_sent', 'Надіслано'], ['repayments_received', 'Отримано'],
+]
+const toggleBalance = id => {
+  if (expandedBalances.value.has(id)) expandedBalances.value.delete(id)
+  else expandedBalances.value.add(id)
+}
 const showSettlementModal = ref(false)
 const settlement = ref(null)
 const transactions = ref([])
@@ -46,7 +60,13 @@ const transactionNumbers = computed(() => new Map(
 ))
 const isRefreshingFinance = ref(false)
 const isWritingSettlement = ref(false)
-const financeMessage = ref('')
+const financeNotice = ref('')
+const financeReadErrors = ref({})
+const updateError = computed(() => {
+  const errors = { ...financeReadErrors.value }
+  if (memberSyncError.value) errors[memberSyncError.value.source] ??= memberSyncError.value.message
+  return Object.values(errors).join(' ')
+})
 const historyUnavailable = ref(false)
 const financeUnavailable = ref(true)
 
@@ -94,7 +114,7 @@ const isCrudBusy = computed(() => isSavingContribution.value || isSavingExpense.
 const financeBusy = computed(() => isRefreshingFinance.value || isWritingSettlement.value || isCrudBusy.value)
 const syncedMembershipVersion = ref(props.membershipVersion)
 const membershipChanged = computed(() => syncedMembershipVersion.value !== props.membershipVersion)
-const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value || membershipChanged.value)
+const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value || membershipChanged.value || isSyncingMembers.value)
 const crudDisabled = computed(() => props.isArchived || !overview.value || financeUnavailable.value || actionsBusy.value || !!pending.value)
 const canManageContribution = (c) =>
   props.currentUserId === props.ownerId || props.currentUserId === c.user?.id
@@ -105,6 +125,7 @@ const canManageExpense = (e) =>
 const canChangeContribution = c => canManageContribution(c) && isActiveMember(c.user)
 const canChangeExpense = e => canManageExpense(e) && (e.shares || []).every(s => isActiveMember(s.user)) &&
   (e.paid_from_pool || isActiveMember(e.paid_by_user))
+const expenseEditBlocked = computed(() => !!editingExpense.value && (editingExpenseMissing.value || !canChangeExpense(editingExpense.value)))
 
 function formatDate(iso) {
   return new Date(iso).toLocaleString('uk-UA', { dateStyle: 'short', timeStyle: 'short' })
@@ -186,37 +207,95 @@ const fetchList = async (reset) => {
   offset.value = pageOffset + LIMIT
 }
 
-async function refreshFinance({ records = false, notice = '' } = {}) {
-  if (isRefreshingFinance.value) return
+let financeRefresh
+function refreshFinance(options = {}) {
+  if (financeRefresh) return financeRefresh
+  financeRefresh = loadFinance(options).finally(() => { financeRefresh = null })
+  return financeRefresh
+}
+
+async function loadFinance({ records = false, notice = '' } = {}) {
   isRefreshingFinance.value = true
-  financeMessage.value = notice
+  financeNotice.value = notice
   try {
-    const reads = [fetchOverview(), fetchTransactions()]
-    if (showSettlementModal.value) reads.push(fetchSettlement())
-    else settlement.value = null
-    if (records) reads.push(fetchList(true))
-    const results = await Promise.allSettled(reads)
-    financeUnavailable.value = results[0].status === 'rejected'
-    if (results.some(result => result.status === 'rejected')) {
-      financeMessage.value = [notice, 'Не вдалося оновити всі фінансові дані. Спробуйте оновити їх ще раз.'].filter(Boolean).join(' ')
-    }
+    const reads = [
+      ['overview', fetchOverview(), 'Не вдалося оновити баланси.'],
+      ['history', fetchTransactions(), 'Не вдалося оновити фінансову історію.'],
+    ]
+    if (showSettlementModal.value || financeReadErrors.value.settlement) {
+      reads.push(['settlement', fetchSettlement(), 'Не вдалося оновити взаєморозрахунки.'])
+    } else settlement.value = null
+    if (records) reads.push(['records', fetchList(true), 'Не вдалося оновити внески та витрати.'])
+    const results = await Promise.allSettled(reads.map(([, request]) => request))
+    const errors = { ...financeReadErrors.value }
+    reads.forEach(([key, , message], index) => {
+      if (results[index].status === 'rejected') errors[key] = message
+      else delete errors[key]
+    })
+    financeReadErrors.value = errors
+    financeUnavailable.value = !!errors.overview
   } finally {
     isRefreshingFinance.value = false
   }
 }
 
-watch([membershipChanged, financeBusy, isLoadingMore], ([changed, busy, loadingMore]) => {
-  if (!changed || busy || loadingMore) return
+let memberRefresh
+function syncExpenseMembers() {
+  if (memberRefresh) return memberRefresh
+  isSyncingMembers.value = true
   syncedMembershipVersion.value = props.membershipVersion
+  const sync = async () => {
+    try {
+      const [tripResult] = await Promise.allSettled([
+        props.refreshMembership(), refreshFinance({ records: true, notice: financeNotice.value }),
+      ])
+      if (tripResult.status === 'rejected') throw tripResult.reason
+      if (!tripResult.value) throw new Error('Не вдалося підтвердити актуальний склад поїздки.')
+      await nextTick()
+      if (financeUnavailable.value) {
+        memberSyncError.value = { source: 'overview', message: 'Не вдалося підтвердити актуальні баланси учасників.' }
+        return false
+      }
+      const ids = new Set(props.members.filter(user => !isDeletedUsername(user.username)).map(user => user.id))
+      const balances = overview.value.participants.filter(p => !p.is_former && !p.is_deleted)
+      if (ids.size !== balances.length || balances.some(p => !ids.has(p.user.id))) {
+        throw new Error('Склад учасників змінився під час оновлення.')
+      }
+      expenseMembers.value = activeMembers.value
+      memberSyncError.value = null
+      return true
+    } catch (error) {
+      memberSyncError.value = { source: 'members', message: `Не вдалося оновити учасників: ${error.message}` }
+      return false
+    }
+  }
+  memberRefresh = sync().finally(() => {
+    memberRefresh = null
+    isSyncingMembers.value = false
+  })
+  return memberRefresh
+}
+
+function retryBudgetUpdate() {
+  if (actionsBusy.value) return
+  if (memberSyncError.value || showExpenseForm.value) return syncExpenseMembers()
+  return refreshFinance({ records: true })
+}
+
+watch([membershipChanged, financeBusy, isLoadingMore, isSyncingMembers], ([changed, busy, loadingMore, syncing]) => {
+  if (!changed || busy || loadingMore || syncing) return
   contributionModal.value = null
-  showExpenseForm.value = false
-  editingExpense.value = null
-  void refreshFinance({ records: true })
+  void syncExpenseMembers()
 })
 
 async function loadBudget() {
-  await refreshFinance({ records: true })
+  await syncExpenseMembers()
   isLoading.value = false
+}
+
+function onBudgetFocus() {
+  if (financeBusy.value || isLoadingMore.value) return
+  void syncExpenseMembers()
 }
 
 const loadMore = async () => {
@@ -313,13 +392,23 @@ const deleteContribution = async (record) => {
   }
 }
 
-const openAddExpense = () => {
+const openAddExpense = async () => {
+  if (showExpenseForm.value) return
+  if (!(await syncExpenseMembers()) || crudDisabled.value) return
+  editingExpenseMissing.value = false
   editingExpense.value = null
   showExpenseForm.value = true
 }
 
-const openEditExpense = (record) => {
+const openEditExpense = async record => {
+  if (showExpenseForm.value) return
+  if (!(await syncExpenseMembers()) || crudDisabled.value) return
+  if (!canChangeExpense(record)) {
+    toast.error('Ця витрата більше недоступна для редагування.')
+    return
+  }
   editingExpense.value = record
+  editingExpenseMissing.value = false
   showExpenseForm.value = true
 }
 
@@ -331,7 +420,7 @@ const closeExpenseForm = () => {
 
 const saveExpense = async (payload) => {
   const isEdit = !!editingExpense.value
-  if (crudDisabled.value || isLoadingMore.value || (isEdit && !canChangeExpense(editingExpense.value))) return
+  if (crudDisabled.value || memberSyncError.value || expenseEditBlocked.value) return
   isSavingExpense.value = true
   try {
     if (isEdit) {
@@ -344,17 +433,30 @@ const saveExpense = async (payload) => {
     editingExpense.value = null
     await refresh()
   } catch (error) {
-    await handleRecordError(error, () => {
-      showExpenseForm.value = false
-      editingExpense.value = null
-    })
+    const membershipErrors = [
+      'Усі учасники часток мають бути учасниками поїздки',
+      'Платник має бути учасником поїздки',
+      'Не можна змінювати витрату за участю колишніх або видалених користувачів',
+      'Не можна змінювати внесок колишнього або видаленого учасника',
+      'Поїздку архівовано — зміни недоступні',
+    ]
+    if ((error.status === 400 && membershipErrors.includes(error.message)) || [403, 404].includes(error.status)) {
+      toast.error(error.message)
+      if (isEdit && error.status === 404) editingExpenseMissing.value = true
+      await syncExpenseMembers()
+    } else {
+      await handleRecordError(error, () => {
+        showExpenseForm.value = false
+        editingExpense.value = null
+      })
+    }
   } finally {
     isSavingExpense.value = false
   }
 }
 
 const deleteExpense = async (record) => {
-  if (crudDisabled.value || isLoadingMore.value || !canChangeExpense(record)) return
+  if (crudDisabled.value || memberSyncError.value || !canChangeExpense(record)) return
   if (!confirm(`Видалити витрату «${record.name}» на ${formatMoney(record.amount)}?`)) return
   isDeleting.value = true
   try {
@@ -480,6 +582,8 @@ async function reverseTransaction(tx) {
 }
 
 onMounted(loadBudget)
+onMounted(() => window.addEventListener('focus', onBudgetFocus))
+onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
 </script>
 
 <template>
@@ -487,9 +591,10 @@ onMounted(loadBudget)
     <div v-if="isLoading && !overview" class="budget-loading">Завантаження бюджету...</div>
 
     <template v-else>
-      <div v-if="financeMessage && !showSettlementModal" class="finance-notice" role="status">
-        <span>{{ financeMessage }}</span>
-        <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="refreshFinance({ records: true })">Оновити дані</button>
+      <div v-if="(financeNotice || updateError) && !showExpenseForm && !showSettlementModal" class="finance-notice" role="status">
+        <span v-if="financeNotice">{{ financeNotice }}</span>
+        <span v-if="updateError">{{ updateError }}</span>
+        <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Оновити дані</button>
       </div>
       <div v-if="pending && !showSettlementModal" class="finance-notice" role="status">
         <span>{{ isWritingSettlement ? 'Надсилаємо запит…' : `Результат запиту невідомий: ${pendingDetails?.label}.` }}</span>
@@ -533,15 +638,21 @@ onMounted(loadBudget)
           <h5>{{ group.title }}</h5>
           <ul class="balances-list">
             <li v-for="p in group.people" :key="p.user.id" class="balance-row">
-              <UserAvatar :username="p.user.username" :color="p.user.avatar_color" :size="24" :is-deleted="p.is_deleted" />
+              <UserAvatar :username="p.user.username" :user-id="p.user.id" :color="p.user.avatar_color" :size="24" :is-deleted="p.is_deleted" />
               <span class="balance-name">{{ usernameOf(p.user) }}</span>
-              <span class="balance-sub">
-                внески {{ formatMoney(p.contributed) }} · оплати {{ formatMoney(p.paid_by_self) }} · частки {{ formatMoney(p.share_costs) }}
-                <br />виплати з банку {{ formatMoney(p.bank_payouts) }} · надіслано {{ formatMoney(p.repayments_sent) }} · отримано {{ formatMoney(p.repayments_received) }}
-              </span>
               <span class="balance-net" :class="{ positive: Number(p.net) > 0, negative: Number(p.net) < 0 }">
-                {{ Number(p.net) >= 0 ? '+' : '' }}{{ formatMoney(p.net) }}
+                {{ Number(p.net) > 0 ? '+' : '' }}{{ formatMoney(Number(p.net) === 0 ? 0 : p.net) }}
               </span>
+              <button type="button" class="btn-cancel balance-toggle" :aria-expanded="expandedBalances.has(p.user.id)"
+                :aria-controls="`balance-details-${p.user.id}`" @click="toggleBalance(p.user.id)">
+                {{ expandedBalances.has(p.user.id) ? 'Згорнути' : 'Деталі' }}
+              </button>
+              <dl v-show="expandedBalances.has(p.user.id)" :id="`balance-details-${p.user.id}`" class="balance-details">
+                <div v-for="[field, label] in balanceDetails" :key="field">
+                  <dt>{{ label }}</dt>
+                  <dd>{{ formatMoney(p[field]) }}</dd>
+                </div>
+              </dl>
             </li>
           </ul>
         </section>
@@ -553,7 +664,7 @@ onMounted(loadBudget)
           <p v-if="contributions.length === 0" class="entries-empty">Поки що немає внесків.</p>
           <ul v-else class="entry-list">
             <li v-for="c in contributions" :key="'c' + c.id" class="entry-row">
-              <UserAvatar :username="c.user?.username" :color="c.user?.avatar_color" :size="28" :is-deleted="statusOf(c.user) === 'deleted'" />
+              <UserAvatar :username="c.user?.username" :user-id="c.user?.id" :color="c.user?.avatar_color" :size="28" :is-deleted="statusOf(c.user) === 'deleted'" />
               <div class="entry-main">
                 <div class="entry-title">
                   <strong>{{ userLabel(c.user) }}</strong>
@@ -577,7 +688,7 @@ onMounted(loadBudget)
           <p v-if="expenses.length === 0" class="entries-empty">Поки що немає витрат.</p>
           <ul v-else class="entry-list">
             <li v-for="e in expenses" :key="'e' + e.id" class="entry-row">
-              <UserAvatar :username="e.created_by?.username" :color="e.created_by?.avatar_color" :size="28" :is-deleted="statusOf(e.created_by) === 'deleted'" />
+              <UserAvatar :username="e.created_by?.username" :user-id="e.created_by?.id" :color="e.created_by?.avatar_color" :size="28" :is-deleted="statusOf(e.created_by) === 'deleted'" />
               <div class="entry-main">
                 <div class="entry-title">
                   <strong>{{ e.name }}</strong>
@@ -599,7 +710,7 @@ onMounted(loadBudget)
               </div>
               <div v-if="!isArchived && canChangeExpense(e)" class="entry-actions">
                 <button class="icon-btn" title="Редагувати" :disabled="crudDisabled || actionsBusy" @click="openEditExpense(e)">✏️</button>
-                <button class="icon-btn" title="Видалити" :disabled="crudDisabled || actionsBusy" @click="deleteExpense(e)">🗑️</button>
+                <button class="icon-btn" title="Видалити" :disabled="crudDisabled || !!memberSyncError" @click="deleteExpense(e)">🗑️</button>
               </div>
             </li>
           </ul>
@@ -650,12 +761,20 @@ onMounted(loadBudget)
       <!-- модалка витрати -->
       <TripExpenseForm
         v-if="showExpenseForm"
-        :members="activeMembers"
+        :members="expenseMembers"
         :current-user-id="currentUserId"
         :expense="editingExpense"
         :is-saving="isSavingExpense"
+        :is-syncing="isSyncingMembers"
+        :update-error="updateError"
+        :notice="financeNotice"
+        :sync-blocked="!!memberSyncError || financeUnavailable"
+        :update-busy="actionsBusy"
+        :save-blocked="crudDisabled || expenseEditBlocked"
+        :edit-blocked="expenseEditBlocked || isArchived"
         @save="saveExpense"
         @close="closeExpenseForm"
+        @refresh-data="retryBudgetUpdate"
       />
 
       <!-- модалка розрахунків -->
@@ -666,7 +785,7 @@ onMounted(loadBudget)
         :owner-id="ownerId"
         :loading="isRefreshingFinance"
         :disabled="actionsBusy"
-        :message="financeMessage"
+        :message="[financeNotice, updateError].filter(Boolean).join(' ')"
         :pending="pendingDetails"
         :blocked="!!pending"
         :retry-unavailable="retryUnavailable"
@@ -674,7 +793,7 @@ onMounted(loadBudget)
         @confirm="confirmSettlement"
         @retry="retryFinanceOperation"
         @dismiss-retry="dismissUnavailableRetry"
-        @refresh="refreshFinance({ records: true })"
+        @refresh="retryBudgetUpdate"
       />
     </template>
   </div>
@@ -772,15 +891,34 @@ onMounted(loadBudget)
   border-bottom: none;
 }
 .balance-name {
+  flex: 1;
+  min-width: 0;
   font-weight: bold;
   color: #2c3e50;
   overflow-wrap: anywhere;
 }
-.balance-sub {
-  color: #7f8c8d;
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
+.balance-toggle {
+  padding: 6px 10px;
+}
+.balance-details {
+  flex: 1 0 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  margin: 0;
+  padding: 8px;
+  box-sizing: border-box;
+  background: #f8fafb;
+  border-radius: 6px;
+}
+.balance-details div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.balance-details dd {
+  margin: 0;
+  white-space: nowrap;
 }
 .balance-net {
   font-weight: bold;
@@ -1007,8 +1145,7 @@ onMounted(loadBudget)
 @media (max-width: 560px) {
   .budget-card { padding: 14px; }
   .overview-grid { grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); }
-  .balance-sub { flex: 1 0 100%; order: 1; }
-  .balance-net { margin-left: auto; }
+  .balance-details { grid-template-columns: 1fr; }
   .entry-title, .entry-meta, .entry-shares { overflow-wrap: anywhere; }
   .contribution-modal { box-sizing: border-box; }
 }

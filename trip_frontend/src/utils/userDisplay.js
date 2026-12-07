@@ -7,3 +7,7 @@ export function deletedAccountLabel(id) {
 export function displayUsername(username, fallback = deletedAccountLabel()) {
   return isDeletedUsername(username) ? deletedAccountLabel() : username || fallback
 }
+
+export function displayUser(user) {
+  return isDeletedUsername(user?.username) ? deletedAccountLabel(user.id) : displayUsername(user?.username)
+}

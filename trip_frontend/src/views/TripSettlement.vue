@@ -94,7 +94,7 @@ function submit() {
               <template v-for="(p, index) in [row.from, row.to]" :key="index">
                 <span v-if="index === 1" class="arrow">→</span>
                 <span v-if="p" class="person">
-                  <UserAvatar :username="p.user.username" :color="p.user.avatar_color" :size="26" :is-deleted="p.deleted" />
+                  <UserAvatar :username="p.user.username" :user-id="p.user.id" :color="p.user.avatar_color" :size="26" :is-deleted="p.deleted" />
                   <span class="who">{{ p.deleted ? deletedAccountLabel(p.user.id) : p.user.username }}</span>
                   <span v-if="p.former && !p.deleted" class="badge">Колишній учасник</span>
                 </span>

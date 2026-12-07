@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import { formatMoney } from '../utils/money'
-import { displayUsername, isDeletedUsername } from '../utils/userDisplay'
+import { displayUser, displayUsername, isDeletedUsername } from '../utils/userDisplay'
 import TripHeader from './TripHeader.vue'
 import TripParticipants from './TripParticipants.vue'
 import TripItemForm from './TripItemForm.vue'
@@ -18,7 +18,16 @@ const router = useRouter()
 const tripId = computed(() => route.params.id)
 const historyVersion = ref(0)
 const membershipVersion = ref(0)
-const activeTab = ref('items')
+const tabs = ['items', 'history', 'budget']
+const activeTab = computed(() => tabs.includes(route.query.tab) ? route.query.tab : 'items')
+watch(() => route.query.tab, tab => {
+  if (route.name === 'TripDetail' && tab !== undefined && !tabs.includes(tab)) {
+    void router.replace({ query: { ...route.query, tab: 'items' }, hash: route.hash })
+  }
+}, { immediate: true })
+const selectTab = tab => {
+  if (tab !== activeTab.value) void router.push({ query: { ...route.query, tab }, hash: route.hash })
+}
 
 const trip = ref(null)
 const isArchived = computed(() => !!trip.value?.is_archived)
@@ -104,21 +113,37 @@ const fetchItems = async () => {
 }
 
 // Завантаження даних поїздки, категорій та речей
+let tripRead
+let tripReadVersion = 0
+const readTrip = () => {
+  const seq = tripSeq.value
+  if (tripRead?.seq === seq) return tripRead.promise
+  const version = tripReadVersion
+  const promise = api.get(`/trips/${tripId.value}`)
+    .then(data => version === tripReadVersion ? data : null)
+    .finally(() => {
+      if (tripRead?.promise === promise) tripRead = null
+    })
+  tripRead = { seq, promise }
+  return promise
+}
+
 const fetchTripData = async () => {
   const seq = tripSeq.value
+  const version = tripReadVersion
   try {
     const [tripData, catsData] = await Promise.all([
-      api.get(`/trips/${tripId.value}`),
+      readTrip(),
       api.get(`/trips/${tripId.value}/categories/`)
     ])
-    if (seq !== tripSeq.value) return
+    if (seq !== tripSeq.value || version !== tripReadVersion || !tripData) return
     trip.value = tripData
     categories.value = catsData
     await fetchItems()
     if (seq !== tripSeq.value) return
     historyVersion.value += 1
   } catch (error) {
-    if (seq !== tripSeq.value) return
+    if (seq !== tripSeq.value || version !== tripReadVersion) return
     if (error.status === 403 || error.status === 404) {
       accessError.value = true
     } else {
@@ -306,8 +331,32 @@ const closeTripAction = () => {
 
 const syncTripMembership = async () => {
   const seq = tripSeq.value
+  tripReadVersion += 1
+  tripRead = null
   await fetchTripData()
   if (seq === tripSeq.value) membershipVersion.value += 1
+}
+
+const refreshMembership = async () => {
+  const seq = tripSeq.value
+  const version = tripReadVersion
+  try {
+    const fresh = await readTrip()
+    if (seq !== tripSeq.value || version !== tripReadVersion || !fresh) return false
+    trip.value = fresh
+    return true
+  } catch (error) {
+    if (seq === tripSeq.value && version === tripReadVersion) {
+      if ([403, 404].includes(error.status)) accessError.value = true
+      throw error
+    }
+    return false
+  }
+}
+
+const onTripFocus = () => {
+  if (!trip.value || activeTab.value === 'budget' || isManagingTrip.value) return
+  void refreshMembership().catch(error => toast.error(error.message))
 }
 
 const confirmTripAction = async () => {
@@ -496,7 +545,7 @@ const unassignOther = async ({ item, user }) => {
   pendingItemId.value = item.id
   try {
     const updated = await api.delete(`/items/${item.id}/assign?user_id=${user.id}`)
-    toast.success(`Позначку ${displayUsername(user.username)} знято. Річ знову вільна.`)
+    toast.success(`Позначку ${displayUser(user)} знято. Річ знову вільна.`)
     applyItemUpdate(updated)
     await refreshTripStats()
   } catch (error) {
@@ -657,7 +706,6 @@ watch(() => route.params.id, () => {
   itemQ.value = ''
   errorMessage.value = ''
   accessError.value = false
-  activeTab.value = 'items'
   historyVersion.value = 0
   membershipVersion.value = 0
   tripAction.value = null
@@ -668,6 +716,8 @@ watch(() => route.params.id, () => {
 })
 
 onMounted(loadTrip)
+onMounted(() => window.addEventListener('focus', onTripFocus))
+onUnmounted(() => window.removeEventListener('focus', onTripFocus))
 
 </script>
 
@@ -726,21 +776,21 @@ onMounted(loadTrip)
         <button
           class="tab-btn"
           :class="{ active: activeTab === 'items' }"
-          @click="activeTab = 'items'"
+          @click="selectTab('items')"
         >
           Речі
         </button>
         <button
           class="tab-btn"
           :class="{ active: activeTab === 'history' }"
-          @click="activeTab = 'history'"
+          @click="selectTab('history')"
         >
           Історія
         </button>
         <button
           class="tab-btn"
           :class="{ active: activeTab === 'budget' }"
-          @click="activeTab = 'budget'"
+          @click="selectTab('budget')"
         >
           💰 Бюджет
         </button>
@@ -799,6 +849,7 @@ onMounted(loadTrip)
           :owner-id="trip.owner?.id"
           :is-archived="isArchived"
           :membership-version="membershipVersion"
+          :refresh-membership="refreshMembership"
           @changed="budgetChanged"
           @access-changed="syncTripMembership"
         />

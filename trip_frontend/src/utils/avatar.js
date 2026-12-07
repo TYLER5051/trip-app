@@ -6,8 +6,9 @@ export const AVATAR_COLORS = [
 
 export const DEFAULT_AVATAR_COLOR = AVATAR_COLORS[0]
 
-export function avatarBackground(color, seed) {
-  if (color && AVATAR_COLORS.includes(color)) return color
+export function avatarBackground(color, seed, userId) {
+  if (/^#[0-9a-f]{6}$/i.test(color ?? '')) return color
+  if (userId != null) return `hsl(${Math.round((Number(userId) * 137.508) % 360)} 60% 36%)`
   if (seed) {
     let hash = 0
     for (let i = 0; i < seed.length; i++) {

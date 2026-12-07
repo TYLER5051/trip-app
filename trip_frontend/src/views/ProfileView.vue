@@ -315,7 +315,7 @@ onMounted(() => {
 
     <template v-else>
       <div class="profile-header">
-        <UserAvatar :username="profile?.username" :color="profile?.avatar_color" :size="64" />
+        <UserAvatar :username="profile?.username" :user-id="profile?.id" :color="profile?.avatar_color" :size="64" />
         <div class="profile-info">
           <h1>{{ profile?.username || 'Профіль' }}</h1>
           <p class="profile-subtitle">Твоя статистика подорожей</p>

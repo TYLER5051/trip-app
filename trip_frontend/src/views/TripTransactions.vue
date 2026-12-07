@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { formatMoney } from '../utils/money'
 
 const props = defineProps({
@@ -14,6 +14,10 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['reverse'])
+const PAGE_SIZE = 8
+const visibleLimit = ref(PAGE_SIZE)
+const visibleTransactions = computed(() => props.transactions.slice(0, visibleLimit.value))
+const hiddenCount = computed(() => props.transactions.length - visibleTransactions.value.length)
 const byId = computed(() => new Map(props.transactions.map(tx => [tx.id, tx])))
 const dateFormat = new Intl.DateTimeFormat('uk-UA', { dateStyle: 'short', timeStyle: 'short' })
 const types = { bank_payout: 'Виплата з банку', repayment: 'Переказ', reversal: 'Скасування' }
@@ -38,7 +42,7 @@ function canReverse(tx) {
     <p v-else-if="unavailable && !transactions.length" class="meta">Не вдалося завантажити історію.</p>
     <p v-else-if="!transactions.length" class="meta">Поки що немає розрахунків.</p>
     <ul v-else class="transaction-list">
-      <li v-for="tx in transactions" :key="tx.id" class="transaction-row">
+      <li v-for="tx in visibleTransactions" :key="tx.id" class="transaction-row">
         <div class="transaction-main">
           <div class="transaction-title">
             <strong>{{ types[tx.type] }} №{{ transactionNumbers.get(tx.id) }}</strong>
@@ -58,6 +62,9 @@ function canReverse(tx) {
         </button>
       </li>
     </ul>
+    <button v-if="hiddenCount" type="button" class="transactions-more" @click="visibleLimit += PAGE_SIZE">
+      Показати ще ({{ hiddenCount }})
+    </button>
   </section>
 </template>
 
@@ -73,6 +80,21 @@ function canReverse(tx) {
 .transactions h4 {
   margin: 0 0 8px;
   font-size: 14px;
+}
+.transactions .transactions-more {
+  display: block;
+  margin: 12px auto 0;
+  background-color: #42b883;
+  color: white;
+  border: none;
+  padding: 7px 18px;
+  border-radius: 16px;
+  font-weight: bold;
+  font-size: 12px;
+  cursor: pointer;
+}
+.transactions .transactions-more:hover {
+  background-color: #35495e;
 }
 .transaction-list {
   list-style: none;

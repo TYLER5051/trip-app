@@ -7,10 +7,17 @@ const props = defineProps({
   members: { type: Array, required: true },
   currentUserId: { type: Number, required: true },
   expense: { type: Object, default: null },
-  isSaving: { type: Boolean, default: false }
+  isSaving: { type: Boolean, default: false },
+  isSyncing: Boolean,
+  updateError: { type: String, default: '' },
+  notice: { type: String, default: '' },
+  syncBlocked: Boolean,
+  updateBusy: Boolean,
+  saveBlocked: Boolean,
+  editBlocked: Boolean,
 })
 
-const emit = defineEmits(['save', 'close'])
+const emit = defineEmits(['save', 'close', 'refresh-data'])
 
 const name = ref('')
 const amount = ref('')
@@ -18,6 +25,7 @@ const paidFromPool = ref(true)
 const paidByUserId = ref(null)
 const note = ref('')
 const rows = ref([])
+const removedSelections = ref(false)
 
 function buildRows(expense) {
   const preset = new Map()
@@ -29,6 +37,7 @@ function buildRows(expense) {
   rows.value = props.members.map(m => ({
     user_id: m.id,
     username: m.username,
+    avatar_color: m.avatar_color,
     checked: expense ? preset.has(m.id) : true,
     amount: toDecimalString(preset.get(m.id) ?? 0)
   }))
@@ -52,6 +61,26 @@ watch(
   },
   { immediate: true }
 )
+
+watch(() => props.members, (members) => {
+  const byId = new Map(members.map(member => [member.id, member]))
+  const previous = new Map(rows.value.map(row => [row.user_id, row]))
+  const removed = rows.value.filter(row => !byId.has(row.user_id))
+  const payerRemoved = paidByUserId.value != null && !byId.has(paidByUserId.value)
+  if (removed.some(row => row.checked) || (payerRemoved && !paidFromPool.value)) removedSelections.value = true
+  if (payerRemoved) paidByUserId.value = null
+  for (const row of rows.value) {
+    const member = byId.get(row.user_id)
+    if (!member) continue
+    row.username = member.username
+    row.avatar_color = member.avatar_color
+  }
+  if (removed.length || members.some(member => !previous.has(member.id))) {
+    rows.value = members.map(member => previous.get(member.id) ?? {
+      user_id: member.id, username: member.username, avatar_color: member.avatar_color, checked: false, amount: '0.00',
+    })
+  }
+})
 
 const amountNum = computed(() => {
   const n = Number(amount.value)
@@ -92,7 +121,7 @@ const splitEqually = () => {
 }
 
 const submit = () => {
-  if (!canSave.value || props.isSaving) return
+  if (!canSave.value || props.isSaving || props.isSyncing || props.syncBlocked || props.saveBlocked) return
   const payload = {
     name: name.value.trim(),
     amount: toDecimalString(amountNum.value),
@@ -109,8 +138,17 @@ const submit = () => {
   <div class="modal-overlay" @click.self="$emit('close')">
     <div class="expense-modal">
       <h3>{{ expense ? 'Редагувати витрату' : 'Додати витрату' }}</h3>
+      <p v-if="isSyncing" role="status">Оновлюємо склад учасників…</p>
+      <div v-if="updateError || notice">
+        <p v-if="notice" role="status">{{ notice }}</p>
+        <p v-if="updateError" role="alert">{{ updateError }}</p>
+        <button type="button" class="btn-cancel" :disabled="updateBusy" @click="emit('refresh-data')">Оновити дані</button>
+      </div>
+      <p v-if="editBlocked" role="alert">Зберегти зміни цієї витрати більше не можна. Чернетку збережено до закриття форми.</p>
+      <p v-else-if="removedSelections" role="status">Недоступного платника або учасників розподілу прибрано. Перевірте вибір і частки вручну.</p>
 
       <form @submit.prevent="submit">
+        <fieldset class="expense-fields" :disabled="isSyncing || syncBlocked || editBlocked">
         <label class="field">
           <span>Назва</span>
           <input v-model="name" type="text" placeholder="напр., Продукти" required />
@@ -134,6 +172,7 @@ const submit = () => {
             </label>
           </div>
           <select v-if="!paidFromPool" v-model="paidByUserId" class="payer-select">
+            <option :value="null" disabled>Оберіть платника</option>
             <option v-for="m in members" :key="m.id" :value="m.id">{{ m.username }}</option>
           </select>
         </div>
@@ -148,7 +187,7 @@ const submit = () => {
             <li v-for="row in rows" :key="row.user_id" class="share-row" :class="{ off: !row.checked }">
               <label class="share-check">
                 <input v-model="row.checked" type="checkbox" />
-                <UserAvatar :username="row.username" :size="22" />
+                <UserAvatar :username="row.username" :user-id="row.user_id" :color="row.avatar_color" :size="22" />
                 <span>{{ row.username }}</span>
               </label>
               <input
@@ -176,12 +215,13 @@ const submit = () => {
           <span>Примітка (необов'язково)</span>
           <input v-model="note" type="text" maxlength="200" placeholder="деталі витрати" />
         </label>
+        </fieldset>
 
         <div class="modal-actions">
           <button type="button" class="btn-cancel" :disabled="isSaving" @click="$emit('close')">
             Скасувати
           </button>
-          <button type="submit" class="btn-save" :disabled="!canSave || isSaving">
+          <button type="submit" class="btn-save" :disabled="!canSave || isSaving || isSyncing || syncBlocked || saveBlocked">
             {{ isSaving ? 'Збереження...' : 'Зберегти' }}
           </button>
         </div>
@@ -191,6 +231,12 @@ const submit = () => {
 </template>
 
 <style scoped>
+.expense-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
 .modal-overlay {
   position: fixed;
   inset: 0;
