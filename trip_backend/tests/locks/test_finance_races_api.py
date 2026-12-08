@@ -7,8 +7,9 @@ from database import SessionLocal
 from routers import budget
 from tests.budget.helpers import (
     add_contribution, add_expense, confirm, dec, delete_account, finance_version,
-    make_two_user_trip, overview, reverse_tx, transactions, trip_detail,
+    overview, reverse_tx, transactions,
 )
+from tests.helpers import make_two_user_trip, trip_detail
 from tests.locks.lock_harness import assert_outcome, check_state, locked_requests
 
 
@@ -138,3 +139,31 @@ def test_finance_lock_order(client, auth_headers, locked_requests, operation):
             assert payment["is_reversed"] is (financial.status == 200)
 
     assert_outcome(results, (200, 200), check_state(final_state))
+
+
+def test_password_change_precedes_post_lock_finance_authorization(client, auth_headers, locked_requests):
+    owner, member, trip, _, _ = make_two_user_trip(client, auth_headers)
+    tid = trip["id"]
+    add_contribution(client, tid, "100.00", owner)
+    before = overview(client, tid, owner)
+    version = finance_version(tid)
+
+    def create(api):
+        return api.post(f"/trips/{tid}/budget/contributions", headers=member, json={"amount": "10.00"})
+
+    def change_password(api):
+        return api.patch("/users/me/password", headers=member, json={
+            "old_password": "password123", "new_password": "newpassword123",
+        })
+
+    finance, password, password_finished_first = locked_requests(
+        create, change_password, hold=(budget, "lock_trip"), allow_second_to_finish=True,
+    )
+
+    def state():
+        assert password_finished_first
+        assert finance.response.headers.get("WWW-Authenticate") == "Bearer"
+        assert overview(client, tid, owner) == before
+        assert finance_version(tid) == version
+
+    assert_outcome((finance, password), (401, 200), check_state(state))

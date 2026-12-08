@@ -8,6 +8,9 @@
 """
 
 
+from tests.items.helpers import create_category
+
+
 def create_trip(client, headers, title):
     r = client.post("/trips/", json={"title": title}, headers=headers)
     assert r.status_code == 200, r.text
@@ -17,12 +20,6 @@ def create_trip(client, headers, title):
 def join_trip(client, headers, trip_id, owner_headers):
     token = client.get(f"/trips/{trip_id}/invite", headers=owner_headers).json()["invite_token"]
     assert client.post(f"/trips/invite/{token}", headers=headers).status_code == 200
-
-
-def create_category(client, headers, trip_id, name):
-    r = client.post(f"/trips/{trip_id}/categories/", json={"name": name}, headers=headers)
-    assert r.status_code == 200, r.text
-    return r.json()
 
 
 def create_item(client, headers, trip_id, category_id, name):

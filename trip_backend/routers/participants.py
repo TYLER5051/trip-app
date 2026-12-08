@@ -28,9 +28,17 @@ def rotate_invite_token(
     request: Request,
     trip_id: int,
     db: Session = Depends(get_db),
-    trip: models.Trip = Depends(get_owned_trip)
+    trip: models.Trip = Depends(get_owned_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
+    if trip.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Тільки організатор має доступ")
+
     ensure_active_trip(trip)
+
     trip.invite_token = secrets.token_urlsafe(32)
     trip.invite_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
     db.commit()

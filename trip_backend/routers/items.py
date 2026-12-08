@@ -56,12 +56,14 @@ def create_item(
     try:
         db.flush()
         log_activity(db, trip.id, current_user.id, "item_created", {"name": db_item.name, "quantity": db_item.quantity}, db_item.id, db_item.category_id)
+        db_item = reload_item(db_item.id, db)
+        response = schemas.ItemResponse.model_validate(db_item)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Така річ вже існує в цій поїздці")
 
-    return reload_item(db_item.id, db)
+    return response
 
 @router.patch("/{item_id}", response_model=schemas.ItemResponse)
 @limiter.limit("100/minute")
@@ -140,12 +142,15 @@ def update_item(
                 )
 
     try:
+        db.flush()
+        db_item = reload_item(item_id, db)
+        response = schemas.ItemResponse.model_validate(db_item)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Така річ вже існує в цій поїздці")
 
-    return reload_item(item_id, db)
+    return response
 
 @router.post("/{item_id}/assign", response_model=schemas.ItemResponse)
 @limiter.limit("150/minute")
@@ -188,6 +193,9 @@ def assign_item(
     try:
         db.add(assignment)
         log_activity(db, trip.id, current_user.id, "item_assigned", {"name": item.name, "quantity": assignment.quantity})
+        db.flush()
+        db_item = reload_item(item_id, db)
+        response = schemas.ItemResponse.model_validate(db_item)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -196,7 +204,7 @@ def assign_item(
         else:
             raise HTTPException(status_code=400, detail="Ви вже взяли цю річ")
 
-    return reload_item(item_id, db)
+    return response
 
 @router.delete("/{item_id}/assign", response_model=schemas.ItemResponse)
 @limiter.limit("150/minute")
@@ -235,12 +243,15 @@ def unassign_item(
     try:
         db.delete(assignment)
         log_activity(db, trip.id, current_user.id, "item_unassigned", {"name": item.name}, item_id=item_id)
+        db.flush()
+        db_item = reload_item(item_id, db)
+        response = schemas.ItemResponse.model_validate(db_item)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Не вдалося зняти позначку. Спробуйте ще раз")
 
-    return reload_item(item_id, db)
+    return response
 
 @router.delete("/{item_id}")
 @limiter.limit("100/minute")

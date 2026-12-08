@@ -9,11 +9,8 @@
   - редагувати/видаляти витрату може лише її автор або організатор;
   - PATCH зі зміною суми без нових часток заборонений (400).
 """
+from tests.helpers import create_trip, join_trip, owner_id, user_id_of
 from tests.budget.helpers import (
-    create_trip,
-    join_trip,
-    owner_id,
-    user_id_of,
     add_contribution,
     add_expense,
     budget_list,

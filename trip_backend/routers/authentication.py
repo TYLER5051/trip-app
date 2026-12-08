@@ -3,7 +3,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from database import get_db
-from deps import get_current_user
+from deps import get_current_user, lock_user
 from rate_limit import limiter
 import auth, models, schemas
 
@@ -47,6 +47,7 @@ def logout_user(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    current_user = lock_user(db, current_user)
     current_user.token_version += 1
     db.commit()
 

@@ -8,10 +8,8 @@
   - банк не повинен піти в мінус: зменшення/видалення внеску, що виснажує банк, заборонене.
 """
 from decimal import Decimal
+from tests.helpers import create_trip, join_trip, owner_id
 from tests.budget.helpers import (
-    create_trip,
-    join_trip,
-    owner_id,
     add_contribution,
     budget_list,
     overview,

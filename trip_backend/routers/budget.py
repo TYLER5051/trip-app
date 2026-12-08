@@ -529,7 +529,7 @@ def create_contribution(
     contribution = models.Contribution(
         trip_id=trip.id,
         user_id=current_user.id,
-        amount=payload.amount,
+        amount=payload.amount.quantize(Decimal("0.01")),
         note=payload.note,
         created_by_id=current_user.id,
     )
@@ -539,13 +539,14 @@ def create_contribution(
         log_activity(db, trip.id, current_user.id, "contribution_added",
                      {"contribution_id": contribution.id, "amount": str(contribution.amount)})
         bump_finance_version(trip)
+        db.flush()
+        response = schemas.ContributionResponse.model_validate(contribution)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Дані змінилися, спробуйте ще раз")
 
-    db.refresh(contribution)
-    return contribution
+    return response
 
 
 @router.patch("/contributions/{contribution_id}", response_model=schemas.ContributionResponse)
@@ -573,7 +574,7 @@ def update_contribution(
     if not fields:
         raise HTTPException(status_code=400, detail="Немає даних для оновлення")
 
-    amount = fields.get("amount", contribution.amount)
+    amount = fields.get("amount", contribution.amount).quantize(Decimal("0.01"))
     _check_bank_after(db, trip.id, excluding_contribution_id=contribution.id,
                       new_contribution_amount=amount)
 
@@ -586,13 +587,14 @@ def update_contribution(
 
     try:
         bump_finance_version(trip)
+        db.flush()
+        response = schemas.ContributionResponse.model_validate(contribution)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Дані змінилися, спробуйте ще раз")
 
-    db.refresh(contribution)
-    return contribution
+    return response
 
 
 @router.delete("/contributions/{contribution_id}")
@@ -664,11 +666,14 @@ def create_expense(
                  {"expense_id": expense.id, "name": expense.name, "amount": str(expense.amount)})
     try:
         bump_finance_version(trip)
+        db.flush()
+        expense = _reload_expense(db, expense.id)
+        response = schemas.ExpenseResponse.model_validate(expense)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Дані змінилися, спробуйте ще раз")
-    return _reload_expense(db, expense.id)
+    return response
 
 
 @router.patch("/expenses/{expense_id}", response_model=schemas.ExpenseResponse)
@@ -736,11 +741,14 @@ def update_expense(
                  {"expense_id": expense.id, "name": expense.name, "amount": str(expense.amount)})
     try:
         bump_finance_version(trip)
+        db.flush()
+        expense = _reload_expense(db, expense.id)
+        response = schemas.ExpenseResponse.model_validate(expense)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Дані змінилися, спробуйте ще раз")
-    return _reload_expense(db, expense.id)
+    return response
 
 
 @router.delete("/expenses/{expense_id}")

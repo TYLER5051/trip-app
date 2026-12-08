@@ -3,11 +3,11 @@ import pytest
 import models
 from database import SessionLocal
 from routers import items
-from tests.budget.helpers import create_trip, delete_account, finance_version, make_two_user_trip
-from tests.items.test_items_core import create_item
-from tests.items.test_items_move import create_category
+from tests.budget.helpers import delete_account, finance_version
+from tests.helpers import create_trip, make_two_user_trip
+from tests.items.helpers import create_category, create_item
+from tests.locks.helpers import assert_deleted, identity
 from tests.locks.lock_harness import assert_outcome, check_state, locked_requests
-from tests.locks.test_delete_account_races_api import assert_deleted, identity
 
 
 def mutate(api, headers, iid, operation, category_id=None):

@@ -1,7 +1,8 @@
 """API-тести історії транзакцій."""
 from sqlalchemy.event import listen, remove
 from database import engine
-from tests.budget.helpers import add_contribution, add_expense, dec, make_two_user_trip, settlement, transactions, finance_version, confirm, reverse_tx, delete_account
+from tests.budget.helpers import add_contribution, add_expense, dec, settlement, transactions, finance_version, confirm, reverse_tx, delete_account
+from tests.helpers import make_two_user_trip
 
 
 def test_transactions_empty_list(client, auth_headers):

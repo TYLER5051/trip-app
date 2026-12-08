@@ -7,10 +7,26 @@
 """
 
 
+from tests.helpers import setup_full_trip
+
+
 def create_trip(client, headers, title):
     r = client.post("/trips/", json={"title": title}, headers=headers)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def test_update_trip_response_fresh_after_commit(client, auth_headers):
+    """Регресія expire_on_commit=False: PATCH title/дати віддає оновлене
+    значення + не втрачає завантажені зв'язки (owner/participants)."""
+    data = setup_full_trip(client, auth_headers)
+    trip_id, org = data["trip_id"], data["org"]
+
+    r = client.patch(f"/trips/{trip_id}", json={"title": "Гори-2026"}, headers=org)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["title"] == "Гори-2026", body
+    assert body["owner"] is not None, "owner не мав загубитися після commit"
 
 
 def test_patch_title_too_short_rejected(client, auth_headers):

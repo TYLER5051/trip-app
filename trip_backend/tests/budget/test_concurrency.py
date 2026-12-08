@@ -6,7 +6,8 @@ from decimal import Decimal
 
 from fastapi.testclient import TestClient
 import main
-from tests.budget.helpers import add_contribution, add_expense, dec, make_two_user_trip, three_user_trip, overview, settlement, transactions, finance_version, confirm, reverse_tx
+from tests.budget.helpers import add_contribution, add_expense, dec, three_user_trip, overview, settlement, transactions, finance_version, confirm, reverse_tx
+from tests.helpers import make_two_user_trip
 
 
 def _concurrent(fns):

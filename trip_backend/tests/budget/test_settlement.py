@@ -2,7 +2,8 @@
 import uuid
 from decimal import Decimal
 
-from tests.budget.helpers import add_contribution, add_expense, dec, finance_version, join_trip, make_two_user_trip, overview, settlement, transactions, confirm, reverse_tx, delete_account
+from tests.budget.helpers import add_contribution, add_expense, dec, finance_version, overview, settlement, transactions, confirm, reverse_tx, delete_account
+from tests.helpers import join_trip, make_two_user_trip
 
 
 def test_settlement_exceeds_recommendation_400(client, auth_headers):

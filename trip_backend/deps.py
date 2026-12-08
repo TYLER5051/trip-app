@@ -43,6 +43,9 @@ def get_current_user(
         raise credentials_exception
     if payload.get("ver") != user.token_version:
         raise credentials_exception
+
+    user._authenticated_token_version = payload.get("ver")
+
     return user
 
 def user_is_member(
@@ -67,12 +70,12 @@ def ensure_trip_access(
     trip: models.Trip,
     current_user: models.User
 ):
-    expected_version = current_user.token_version
+    expected_version = getattr(current_user, "_authenticated_token_version", None)
     user_state = db.query(
         models.User.is_deleted, models.User.token_version
     ).filter(models.User.id == current_user.id).first()
 
-    if user_state is None or user_state.token_version != expected_version or user_state.is_deleted:
+    if expected_version is None or user_state is None or user_state.token_version != expected_version or user_state.is_deleted:
         raise HTTPException(
             status_code=401,
             detail="Не вдалося підтвердити авторизацію",
@@ -166,7 +169,7 @@ def lock_user(
     status_code: int = 401,
     check_token_version: bool = True
 ) -> models.User:
-    expected_version = user.token_version
+    expected_version = getattr(user, "_authenticated_token_version", None)
 
     u = (
         db.query(models.User)
@@ -188,7 +191,7 @@ def lock_user(
             detail="Користувача не знайдено"
         )
 
-    if check_token_version and expected_version != u.token_version:
+    if check_token_version and (expected_version != u.token_version or expected_version is None):
         raise HTTPException(
             status_code=401,
             detail="Версія токена застаріла",

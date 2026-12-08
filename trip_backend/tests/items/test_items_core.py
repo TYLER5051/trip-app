@@ -10,6 +10,9 @@
 """
 
 
+from tests.items.helpers import create_item
+
+
 def setup_trip(client, auth_headers):
     org = auth_headers("org_core")
     u1 = auth_headers("p_one")
@@ -25,13 +28,6 @@ def setup_trip(client, auth_headers):
         assert r.status_code == 200, r.text
 
     return trip_id, cat1["id"], cat2["id"], org, u1, u2
-
-
-def create_item(client, headers, trip_id, category_id, name, **extra):
-    body = {"name": name, "trip_id": trip_id, "category_id": category_id, **extra}
-    r = client.post("/items/", json=body, headers=headers)
-    assert r.status_code == 200, r.text
-    return r.json()
 
 
 def patch(client, headers, item_id, **body):

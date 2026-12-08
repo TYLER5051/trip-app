@@ -250,7 +250,6 @@ def copy_trip(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    ensure_active_trip(trip)
     if copy_request.source_trip_id == trip_id:
         raise HTTPException(status_code=400, detail="Не можна копіювати речі з цієї ж поїздки")
 
@@ -467,7 +466,7 @@ def transfer_owner(
         trip.participants.append(current_user)
 
     bump_finance_version(trip)
-    db.commit()
+    db.flush()
     trip = (
         db.query(models.Trip)
         .options(
@@ -478,8 +477,10 @@ def transfer_owner(
         .filter(models.Trip.id == trip_id)
         .first()
         )
+    response = schemas.TripDetailResponse.model_validate(trip)
+    db.commit()
 
-    return trip
+    return response
 
 @router.post("/{trip_id}/archive", response_model=schemas.TripDetailResponse)
 @limiter.limit("30/minute")

@@ -27,11 +27,21 @@ def test_successful_transfer_swaps_roles(client, auth_headers):
     trip = create_trip(client, org)
     _join(client, guest, org, trip["id"])
 
-    r = transfer(client, org, trip["id"], _user_id(client, guest))
+    org_id = _user_id(client, org)
+    guest_id = _user_id(client, guest)
+    r = transfer(client, org, trip["id"], guest_id)
     assert r.status_code == 200, r.text
     data = r.json()
     assert data["owner"]["username"] == "guest"
     assert [p["username"] for p in data["participants"]] == ["org"]
+    assert data["owner"]["id"] == guest_id
+    participant_ids = {p["id"] for p in data["participants"]}
+    assert guest_id not in participant_ids
+    assert org_id in participant_ids
+
+    stored = client.get(f"/trips/{trip['id']}", headers=org)
+    assert stored.status_code == 200
+    assert stored.json()["owner"]["id"] == guest_id
 
 
 def test_only_current_owner_can_transfer(client, auth_headers):

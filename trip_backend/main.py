@@ -7,6 +7,7 @@ import re
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy.exc import DBAPIError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from database import engine
@@ -31,6 +32,23 @@ app = FastAPI(title="Smart Trip API")
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+@app.exception_handler(DBAPIError)
+async def database_exception_handler(
+    request: Request,
+    exc: DBAPIError
+):
+    sqlstate = getattr(exc.orig, "pgcode", None)
+    if sqlstate == "40P01":
+        path = re.sub(r"(/invite/)[^/]+", r"\1***", request.url.path)
+        logger.warning(
+            "Database deadlock detected (SQLSTATE %s): %s %s",
+            sqlstate,
+            request.method,
+            path,
+        )
+        return JSONResponse(content={"detail": "Тимчасовий конфлікт операцій. Спробуйте ще раз"}, status_code=503)
+    raise exc
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",

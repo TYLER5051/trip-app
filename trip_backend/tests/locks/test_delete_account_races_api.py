@@ -4,26 +4,10 @@ import auth
 import models
 from database import SessionLocal
 from routers import participants, trips, users
-from tests.budget.helpers import create_trip, delete_account, finance_version, trip_detail
+from tests.budget.helpers import delete_account, finance_version
+from tests.helpers import create_trip, trip_detail
+from tests.locks.helpers import assert_deleted, identity
 from tests.locks.lock_harness import assert_outcome, check_state, locked_requests
-
-
-def identity(client, headers):
-    response = client.get("/users/me", headers=headers)
-    assert response.status_code == 200, response.text
-    uid = response.json()["id"]
-    with SessionLocal() as db:
-        return uid, db.get(models.User, uid).token_version
-
-
-def assert_deleted(client, headers, uid, version):
-    assert client.get("/users/me", headers=headers).status_code == 401
-    with SessionLocal() as db:
-        user = db.get(models.User, uid)
-        assert user.is_deleted and user.deleted_at is not None
-        assert user.hashed_password is None and user.avatar_color is None
-        assert user.token_version == version + 1
-        assert not user.participating_trips and not user.owned_trips
 
 
 @pytest.mark.parametrize("join_first", [True, False], ids=["join-first", "delete-first"])

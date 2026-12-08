@@ -43,17 +43,6 @@ def test_fresh_token_has_long_expiry(client, auth_headers):
     assert expires > datetime.now(timezone.utc)
 
 
-def test_fresh_token_still_joins(client, auth_headers):
-    org = auth_headers("org")
-    guest = auth_headers("guest")
-    trip = create_trip(client, org)
-    token = invite_token_of(client, trip["id"], org)
-
-    r = client.post(f"/trips/invite/{token}", headers=guest)
-    assert r.status_code == 200, r.text
-    assert r.json()["trip_id"] == trip["id"]
-
-
 def test_expired_token_cannot_be_used(client, auth_headers):
     org = auth_headers("org")
     guest = auth_headers("guest")

@@ -7,11 +7,8 @@
   - settlement: гроші з банку йдуть кредиторам пропорційно net (r = min(1, bank/sum_pos)),
     борги перекриваються переказами «боржник -> кредитор» (greedy).
 """
+from tests.helpers import create_trip, join_trip, owner_id, user_id_of
 from tests.budget.helpers import (
-    create_trip,
-    join_trip,
-    owner_id,
-    user_id_of,
     add_contribution,
     add_expense,
     overview,
