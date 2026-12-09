@@ -2,7 +2,14 @@ name: Trip App CI
 on:
   push:
     branches:
-      - ci/github-actions
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
 permissions:
   contents: read
 concurrency:
