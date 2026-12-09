@@ -53,3 +53,23 @@ jobs:
 
       - name: Run auth tests
         run: python -m pytest tests -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    defaults:
+      run:
+        working-directory: trip_frontend
+
+    steps:
+      - name: Setupe Node.js
+        uses: actions/setup-node@7
+        with:
+          node-version: "24"
+
+      - name: Check Node.js version
+        run: node --version
+
+      - name: Install frontend dependencies
+        run: npm ci
