@@ -3,16 +3,21 @@ on:
   push:
     branches:
       - ci/github-actions
+permissions:
+  contents: read
 jobs:
   hello:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Print welcome message
-        run: echo "Hello from GitHub Actions!"
+      - name: List files before checkout
+        run: ls -la
 
-      - name: Check operation system
-        run: uname -a
+      - name: Checkout repository
+        run: actions/checkout@v6
 
-      - name: Check working directory
-        run: pwd
+      - name: List files after checkout
+        run: ls -la
+
+      - name: Check git branch
+        run: git branch --show-current
