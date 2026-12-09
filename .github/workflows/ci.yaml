@@ -8,6 +8,7 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     defaults:
       run:
@@ -51,4 +52,4 @@ jobs:
         run: python -m pip check
 
       - name: Run auth tests
-        run: python -m pytest tests/auth/test_authentication.py -q
+        run: python -m pytest tests -q
