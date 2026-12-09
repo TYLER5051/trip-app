@@ -6,18 +6,20 @@ on:
 permissions:
   contents: read
 jobs:
-  hello:
+  backend:
     runs-on: ubuntu-latest
 
     steps:
-      - name: List files before checkout
-        run: ls -la
-
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: List files after checkout
-        run: ls -la
+      - name: Setup Python
+        uses: actinos/setup-python@v7
+        with:
+          python-version: "3.12"
 
-      - name: Check git branch
-        run: git branch --show-current
+      - name: Check Python version
+        run: python --version
+
+      - name: Check pip version
+        run: python -m pip --version
