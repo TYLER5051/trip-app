@@ -63,6 +63,9 @@ jobs:
         working-directory: trip_frontend
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
       - name: Setupe Node.js
         uses: actions/setup-node@v7
         with:
