@@ -51,4 +51,4 @@ jobs:
         run: python -m pip check
 
       - name: Run auth tests
-        run: python -m pytest test/auth/test_authentication.py -q
+        run: python -m pytest tests/auth/test_authentication.py -q
