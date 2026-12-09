@@ -1,0 +1,18 @@
+name: Trip App CI
+on:
+  push:
+    branches:
+      - ci/github-actions
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Print welcome message
+        run: echo "Hello from GitHub Actions!"
+
+      - name: Check operation system
+        run: uname -a
+
+      - name: Check working directory
+        run: pwd
