@@ -60,7 +60,7 @@ def assert_integrity(db, expected_constraint):
         db.commit()
     db.rollback()
     diag = exc_info.value.orig.diag
-    assert diag is not None, "не отримано діагностику psycopg2"
+    assert diag is not None, "не отримано діагностику помилки PostgreSQL"
     assert diag.constraint_name == expected_constraint, (
         f"очікувалось обмеження {expected_constraint!r}, отримано {diag.constraint_name!r}: {diag.message_primary}"
     )
@@ -72,7 +72,7 @@ def assert_execute_fails(db, statement, expected_constraint):
         db.execute(statement)
     db.rollback()
     diag = exc_info.value.orig.diag
-    assert diag is not None, "не отримано діагностику psycopg2"
+    assert diag is not None, "не отримано діагностику помилки PostgreSQL"
     assert diag.constraint_name == expected_constraint, (
         f"очікувалось обмеження {expected_constraint!r}, отримано {diag.constraint_name!r}: {diag.message_primary}"
     )

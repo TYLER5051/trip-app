@@ -7,7 +7,7 @@ from deps import get_current_user, lock_user
 from rate_limit import limiter
 import auth, models, schemas
 
-PASSWORD_FOR_TIMING = auth.pwd_context.hash("dummy-password-for-timing")
+PASSWORD_FOR_TIMING = auth.get_password_hash("dummy-password-for-timing")
 
 router = APIRouter()
 
@@ -33,9 +33,12 @@ def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestFor
         models.User.is_deleted.is_(False)
     ).first()
 
-    if user is None or not user.hashed_password or not auth.verify_password(form_data.password, user.hashed_password):
-        auth.pwd_context.verify(form_data.password, PASSWORD_FOR_TIMING)
+    if user is None or not user.hashed_password:
+        auth.verify_password(form_data.password, PASSWORD_FOR_TIMING)
         raise HTTPException(status_code=401, detail="Неправильний логін або пароль")
+    else:
+        if not auth.verify_password(form_data.password, user.hashed_password):
+            raise HTTPException(status_code=401, detail="Неправильний логін або пароль")
 
     access_token = auth.create_access_token(data={"sub": str(user.id), "ver": user.token_version})
     return {"username": user.username, "access_token": access_token, "token_type": "bearer"}

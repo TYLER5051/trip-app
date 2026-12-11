@@ -9,8 +9,10 @@
 """
 
 
+import jwt
+import pytest
+
 import auth
-from jose import jwt
 
 
 def _user_id(client, headers):
@@ -90,17 +92,18 @@ def test_me_counts_assigned_items(client, auth_headers):
 
 def test_me_change_password(client, auth_headers):
     headers = auth_headers("traveller")
+    new_password = "ї" * 128
 
     r = client.patch(
         "/users/me/password",
-        json={"old_password": "wrong-old", "new_password": "newpassword123"},
+        json={"old_password": "wrong-old", "new_password": new_password},
         headers=headers,
     )
     assert r.status_code == 400
 
     r = client.patch(
         "/users/me/password",
-        json={"old_password": "password123", "new_password": "newpassword123"},
+        json={"old_password": "password123", "new_password": new_password},
         headers=headers,
     )
     assert r.status_code == 200
@@ -120,8 +123,25 @@ def test_me_change_password(client, auth_headers):
         "/login", data={"username": "traveller", "password": "password123"}
     ).status_code == 401
     assert client.post(
-        "/login", data={"username": "traveller", "password": "newpassword123"}
+        "/login", data={"username": "traveller", "password": new_password}
     ).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("new_password", "error_type"), [("a" * 7, "string_too_short"), ("ї" * 129, "string_too_long")],
+    ids=["7-characters", "129-characters"],
+)
+def test_me_change_password_rejects_new_password_outside_length_limits(client, auth_headers, new_password, error_type):
+    headers = auth_headers("traveller")
+    r = client.patch(
+        "/users/me/password",
+        json={"old_password": "password123", "new_password": new_password},
+        headers=headers,
+    )
+    assert r.status_code == 422, r.text
+    assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
+        (["body", "new_password"], error_type)
+    ]
 
 
 def test_trips_role_filter(client, auth_headers):

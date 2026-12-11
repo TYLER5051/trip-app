@@ -76,10 +76,16 @@ def test_register_invalid_username_rejected(client, bad_username):
     assert r.status_code == 422, r.text
 
 
-def test_register_password_longer_than_72_rejected(client):
-    """bcrypt мовчки обрізає пароль на 72 байти — такі паролі треба відхиляти."""
-    r = client.post("/register", json={"username": "longpwd", "password": "a" * 73})
+@pytest.mark.parametrize(
+    ("password", "error_type"), [("a" * 7, "string_too_short"), ("ї" * 129, "string_too_long")],
+    ids=["7-characters", "129-characters"],
+)
+def test_register_rejects_password_outside_length_limits(client, password, error_type):
+    r = client.post("/register", json={"username": "invalidpwd", "password": password})
     assert r.status_code == 422, r.text
+    assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
+        (["body", "password"], error_type)
+    ]
 
 
 def test_register_valid_username_with_dash_underscore_ok(client):

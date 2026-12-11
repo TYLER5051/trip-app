@@ -6,12 +6,13 @@ from sqlalchemy import event
 
 import main
 import models
-from database import SessionLocal
+from database import SessionLocal, engine
 from tests.helpers import create_trip
 
 
 @pytest.mark.parametrize(("sqlstate", "status"), [("40P01", 503), ("40001", 500)])
 def test_database_error_after_flush(client, auth_headers, caplog, sqlstate, status):
+    assert engine.dialect.driver == "psycopg"
     owner = auth_headers("database_error_owner")
     member = auth_headers("database_error_member")
     tid = create_trip(client, owner)["id"]

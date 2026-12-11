@@ -10,7 +10,7 @@ class UserBase(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
 class UserCreate(UserBase):
-    password: str = Field(min_length=8, max_length=72)
+    password: str = Field(min_length=8, max_length=128)
 
     @field_validator("username")
     def validate_username(cls, name):
@@ -185,7 +185,7 @@ class InviteTokenResponse(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     old_password: str
-    new_password: str = Field(min_length=8, max_length=72)
+    new_password: str = Field(min_length=8, max_length=128)
 
 class TransferOwnerRequest(BaseModel):
     new_owner_id: int

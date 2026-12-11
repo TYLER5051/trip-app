@@ -18,7 +18,7 @@ trip_app/
 │   ├── database.py        # engine / session
 │   ├── models.py          # SQLAlchemy models
 │   ├── schemas.py         # Pydantic schemas
-│   ├── auth.py            # JWT + bcrypt
+│   ├── auth.py            # JWT + Argon2id (pwdlib)
 │   ├── docker-compose.yaml# db + pgadmin
 │   ├── init.sql          # auto-creates test_trip_db on first PostgreSQL init
 │   └── .env.example       # copy to .env
@@ -44,7 +44,17 @@ docker compose up -d pgadmin     # optional, on :5050
 # (POSTGRES_DB) and the test DB (test_trip_db) via init.sql.
 
 python -m venv venv
-source venv/Scripts/activate     # Windows: venv\Scripts\activate.bat
+```
+
+Both `DATABASE_URL` and `TEST_DATABASE_URL` must use the `postgresql+psycopg://` scheme.
+
+Activate the virtual environment for your shell:
+
+- Windows Git Bash: `source venv/Scripts/activate`
+- Windows PowerShell: `.\venv\Scripts\Activate.ps1`
+- Linux/macOS: `source venv/bin/activate`
+
+```bash
 pip install -r requirements.txt
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
@@ -77,7 +87,7 @@ require `Authorization: Bearer <token>`.
 ```bash
 cd trip_backend
 # .env must contain TEST_DATABASE_URL pointing to test_trip_db
-venv/Scripts/python -m pytest tests -q
+python -m pytest tests -q
 ```
 
 - Tests run against a dedicated DB `test_trip_db` (never the dev DB `trip_db`).
@@ -89,4 +99,4 @@ venv/Scripts/python -m pytest tests -q
 - `.env` files are **git-ignored**; only `.env.example` templates are committed.
 - Never commit real credentials — rotate `SECRET_KEY` if it is ever exposed.
 - `SECRET_KEY` must be set, otherwise JWT signing fails at import time.
-- `ACCESS_TOKEN_EXPIRE_MINUTES` is required by `auth.py` (see `.env.example`).
+- `ACCESS_TOKEN_EXPIRE_MINUTES` is optional and defaults to 60 minutes.

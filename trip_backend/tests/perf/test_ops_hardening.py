@@ -1,3 +1,4 @@
+from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -95,10 +96,11 @@ def test_mutating_endpoints_have_rate_limits():
     """Метадата-перевірка: кожен мутаційний ендпоінт обгорнутий @limiter.limit
     slowapi (обгортка має `__wrapped__`). Сам лімітер у тестах вимкнено,
     тому перевіряємо лише факт наявності декоратора."""
+    routes = list(iter_route_contexts(main.app.routes))
     for method, path in MUTATING_ROUTES:
         matches = [
-            r for r in main.app.routes
-            if getattr(r, "path", None) == path and method in (r.methods or set())
+            r for r in routes
+            if r.path == path and method in (r.methods or set())
         ]
         assert matches, f"Маршрут {method} {path} не знайдено"
         endpoint = matches[0].endpoint

@@ -42,7 +42,7 @@ def locked_requests(client, monkeypatch):
     def record_sqlstate(context):
         if context.connection is not None:
             result = context.connection.info.get("race_result")
-            code = getattr(context.original_exception, "pgcode", None)
+            code = getattr(context.original_exception, "sqlstate", None)
             if result is not None and code:
                 result.sqlstates.append(code)
 

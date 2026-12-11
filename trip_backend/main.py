@@ -38,7 +38,7 @@ async def database_exception_handler(
     request: Request,
     exc: DBAPIError
 ):
-    sqlstate = getattr(exc.orig, "pgcode", None)
+    sqlstate = getattr(exc.orig, "sqlstate", None)
     if sqlstate == "40P01":
         path = re.sub(r"(/invite/)[^/]+", r"\1***", request.url.path)
         logger.warning(
