@@ -21,8 +21,10 @@ See [Vite Configuration Reference](https://vite.dev/config/).
 
 ## Project Setup
 
+Requires Node.js `^22.18.0 || >=24.12.0` and npm `>=9.0.0`. After cloning, run this from `trip_frontend` to install the versions in the lockfile:
+
 ```sh
-npm install
+npm ci
 ```
 
 ### Compile and Hot-Reload for Development
@@ -37,8 +39,7 @@ npm run dev
 npm run build
 ```
 
-### Lint with [ESLint](https://eslint.org/)
+### Lint with Oxlint and ESLint
 
-```sh
-npm run lint
-```
+- `npm run lint` applies automatic fixes and may modify files.
+- `npm run lint:ci` checks without modifying files.

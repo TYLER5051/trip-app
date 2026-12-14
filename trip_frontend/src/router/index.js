@@ -33,18 +33,15 @@ const router = createRouter({
   routes
 })
 
-router.beforeEach((to, from, next) => {
+router.beforeEach((to) => {
   const isAuthenticated = !!localStorage.getItem('access_token')
 
   if (!isAuthenticated && to.name !== 'Login') {
-    next({ name: 'Login', query: { redirect: to.fullPath } })
-  } 
+    return { name: 'Login', query: { redirect: to.fullPath } }
+  }
 
-  else if (isAuthenticated && to.name === 'Login') {
-    next({ name: 'Home' })
-  } 
-  else {
-    next() 
+  if (isAuthenticated && to.name === 'Login') {
+    return { name: 'Home' }
   }
 })
 

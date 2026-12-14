@@ -87,7 +87,7 @@ const submitCategory = () => {
 <template>
   <div class="add-item-card">
     <h3>Додати річ у список</h3>
-    
+
     <form @submit.prevent="submitItem" class="item-form">
       <input ref="itemNameInput" type="text" v-model="newItemName" placeholder="Назва речі (напр., Намет)" required />
       <select v-model="selectedCategoryId">
@@ -126,7 +126,7 @@ const submitCategory = () => {
         {{ showCategoryForm ? 'Сховати' : '+ Створити нову категорію' }}
       </a>
     </div>
-    
+
     <form v-if="showCategoryForm" @submit.prevent="submitCategory" class="category-form">
       <input type="text" v-model="newCategoryName" placeholder="Назва нової категорії (напр., Їжа)" required />
       <button type="submit" class="btn-secondary" :disabled="isCreatingCategory">

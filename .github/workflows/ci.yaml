@@ -84,7 +84,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "^24.12.0"
           cache: "npm"
           cache-dependency-path: trip_frontend/package-lock.json
 

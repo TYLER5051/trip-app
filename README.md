@@ -63,12 +63,16 @@ Tables are created automatically on first startup (`Base.metadata.create_all`).
 
 ### 2. Frontend
 
+Requires Node.js `^22.18.0 || >=24.12.0` and npm `>=9.0.0`. After cloning, use `npm ci` to install the versions in the lockfile.
+
 ```bash
 cd trip_frontend
 cp .env.example .env             # VITE_API_URL=http://localhost:8000
-npm install
+npm ci
 npm run dev                      # http://localhost:5173
 ```
+
+Run `npm run lint` to apply automatic fixes, or `npm run lint:ci` to check without changing files.
 
 > The frontend port is the Vite default (`5173`). The backend CORS policy allows
 > `http://localhost:5173` and `http://localhost:3000` — adjust
