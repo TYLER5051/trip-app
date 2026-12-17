@@ -28,6 +28,12 @@ def register_user(request: Request, user: schemas.UserCreate, db: Session = Depe
 @router.post("/login")
 @limiter.limit("10/minute")
 def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    if len(form_data.password) > 128:
+        raise HTTPException(status_code=422, detail="Максимальна довжина пароля 128 символів")
+
+    if "\x00" in form_data.username:
+        raise HTTPException(status_code=422, detail="Ім'я користувача не може містити NUL-символ")
+
     user = db.query(models.User).filter(
         models.User.username == form_data.username,
         models.User.is_deleted.is_(False)

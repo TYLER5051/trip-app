@@ -7,6 +7,8 @@
   - невалідні limit/offset → 422.
 """
 
+from sqlalchemy import event
+
 
 def create_trip(client, headers, title):
     r = client.post("/trips/", json={"title": title}, headers=headers)
@@ -46,6 +48,45 @@ def test_empty_and_whitespace_q_ignored(client, auth_headers):
         res = get_trips(client, org, q=q)
         assert res["total"] == 1
         assert [t["title"] for t in res["items"]] == ["Похід"]
+
+
+def test_nul_in_search_invite_and_login_is_rejected_before_sql_binding(client, auth_headers, db_session):
+    org = auth_headers("org")
+    trip = create_trip(client, org, "Похід")
+    marker = "private-nul-marker"
+    value = marker + "\x00tail"
+    invite_path = f"/trips/invite/{marker}%00tail"
+    cases = (
+        ("GET", "/trips/", {"params": {"q": value}}, ["query", "q"]),
+        ("GET", f"/trips/{trip['id']}/items/", {"params": {"q": value}}, ["query", "q"]),
+        ("GET", f"{invite_path}/preview", {}, ["path", "token"]),
+        ("POST", invite_path, {}, ["path", "token"]),
+        ("POST", "/login", {"data": {"username": value, "password": "password123"}}, None),
+    )
+    engine = db_session.get_bind()
+    invalid_sql = []
+
+    def capture_sql(conn, cursor, statement, parameters, context, executemany):
+        if marker in statement or marker in repr(parameters):
+            invalid_sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture_sql)
+    try:
+        for method, path, kwargs, location in cases:
+            r = client.request(method, path, headers=org, **kwargs)
+            assert r.status_code == 422, (method, path)
+            assert marker not in r.text
+            detail = r.json()["detail"]
+            if location is None:
+                assert isinstance(detail, str)
+            else:
+                error, = detail
+                assert error["loc"] == location
+                assert error["type"] == "value_error"
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_sql)
+
+    assert invalid_sql == []
 
 
 def test_pagination_limit_offset_and_total(client, auth_headers):

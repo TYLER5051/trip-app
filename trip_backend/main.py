@@ -4,9 +4,11 @@ import time
 import uuid
 import models
 import re
+import math
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import DBAPIError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,6 +27,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+
+logging.getLogger("uvicorn.access").disabled = True
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -49,6 +53,49 @@ async def database_exception_handler(
         )
         return JSONResponse(content={"detail": "Тимчасовий конфлікт операцій. Спробуйте ще раз"}, status_code=503)
     raise exc
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError
+):
+    safe_errors = []
+
+    allowed_ctx_keys = {
+        "min_length",
+        "max_length",
+        "gt",
+        "ge",
+        "lt",
+        "le",
+        "multiple_of",
+    }
+
+    for e in exc.errors():
+        safe_error = {
+            k: v
+            for k, v in e.items()
+            if k in ("loc", "type", "msg")
+        }
+
+        ctx = e.get("ctx", {})
+
+        safe_ctx = {
+            k: v
+            for k, v in ctx.items()
+            if k in allowed_ctx_keys
+            and (
+                type(v) is int
+                or (type(v) is float and math.isfinite(v))
+            )
+        }
+
+        if safe_ctx:
+            safe_error["ctx"] = safe_ctx
+
+        safe_errors.append(safe_error)
+
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",

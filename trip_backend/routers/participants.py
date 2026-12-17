@@ -49,7 +49,7 @@ def rotate_invite_token(
 @limiter.limit("60/minute")
 def join_by_invite_token(
     request: Request,
-    token: str,
+    token: schemas.SafeText,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -94,7 +94,7 @@ def join_by_invite_token(
 @limiter.limit("60/minute")
 def preview_invite(
     request: Request,
-    token: str,
+    token: schemas.SafeText,
     db: Session = Depends(get_db)
 ):
     trip = (

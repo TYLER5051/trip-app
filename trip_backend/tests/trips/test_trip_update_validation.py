@@ -61,6 +61,14 @@ def test_patch_title_valid_is_trimmed_and_applied(client, auth_headers):
     assert r.status_code == 200, r.text
     assert r.json()["title"] == "Великий похід"
 
+    r = client.patch(f"/trips/{trip['id']}", json={"title": "private-title\x00marker"}, headers=org)
+    assert r.status_code == 422
+    error, = r.json()["detail"]
+    assert set(error) == {"loc", "type", "msg"}
+    assert error["loc"] == ["body", "title"]
+    assert error["type"] == "value_error"
+    assert "private-title" not in r.text
+
 
 def test_patch_title_alongside_dates(client, auth_headers):
     org = auth_headers("title_dates")

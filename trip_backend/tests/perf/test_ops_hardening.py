@@ -1,8 +1,12 @@
+import logging
+
+import pytest
 from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import main
+from tests.helpers import create_trip
 from tests.items.helpers import create_item, setup_hardening_trip as setup_trip
 
 
@@ -22,35 +26,63 @@ def test_cors_unknown_origin_not_reflected(client):
     assert r.headers.get("access-control-allow-origin") is None
 
 
-def _enable_limiter():
-    previous = main.app.state.limiter.enabled
-    main.app.state.limiter.enabled = True
-    return previous
+@pytest.fixture
+def enabled_limiter(monkeypatch):
+    limiter = main.app.state.limiter
+    limiter.reset()
+    with monkeypatch.context() as patch:
+        patch.setattr(limiter, "enabled", True)
+        try:
+            yield
+        finally:
+            limiter.reset()
 
 
-def test_register_rate_limited_after_5(client):
-    previous = _enable_limiter()
-    try:
-        for i in range(5):
-            r = client.post("/register", json={"username": f"rl_{i}", "password": "password123"})
-            assert r.status_code == 200, r.text
-        r = client.post("/register", json={"username": "rl_last", "password": "password123"})
-        assert r.status_code == 429
-    finally:
-        main.app.state.limiter.enabled = previous
+def test_register_rate_limited_after_5(client, enabled_limiter):
+    for i in range(5):
+        r = client.post("/register", json={"username": f"rl_{i}", "password": "password123"})
+        assert r.status_code == 200, r.text
+    r = client.post("/register", json={"username": "rl_last", "password": "password123"})
+    assert r.status_code == 429
 
 
-def test_read_endpoint_rate_limited(client, auth_headers):
+def test_read_endpoint_rate_limited_without_blocking_another(client, auth_headers, enabled_limiter):
     headers = auth_headers("rl_reader")
-    previous = _enable_limiter()
-    try:
-        for _ in range(100):
-            r = client.get("/trips/", headers=headers)
-            assert r.status_code == 200, r.text
+    trip = create_trip(client, headers)
+    for _ in range(100):
         r = client.get("/trips/", headers=headers)
-        assert r.status_code == 429
-    finally:
-        main.app.state.limiter.enabled = previous
+        assert r.status_code == 200, r.text
+    assert client.get("/trips/", headers=headers).status_code == 429
+
+    r = client.get(f"/trips/{trip['id']}", headers=headers)
+    assert r.status_code == 200, r.text
+
+
+def test_invite_preview_shares_quota_and_redacts_tokens(client, auth_headers, enabled_limiter, caplog):
+    headers = auth_headers("rl_invite_owner")
+    tokens = []
+    for _ in range(3):
+        trip = create_trip(client, headers)
+        r = client.get(f"/trips/{trip['id']}/invite", headers=headers)
+        assert r.status_code == 200, r.text
+        tokens.append(r.json()["invite_token"])
+    assert len(set(tokens)) == 3
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="httpx2"),
+        caplog.at_level(logging.INFO, logger="trip_api"),
+    ):
+        for i in range(60):
+            r = client.get(f"/trips/invite/{tokens[i % 2]}/preview")
+            assert r.status_code == 200, r.text
+        r = client.get(f"/trips/invite/{tokens[2]}/preview")
+        assert r.status_code == 429, r.text
+
+    assert all(token not in caplog.text for token in tokens)
+    messages = [record.getMessage() for record in caplog.records if record.name == "trip_api"]
+    assert sum("GET /trips/invite/***/preview -> 200" in message for message in messages) == 60
+    assert sum("GET /trips/invite/***/preview -> 429" in message for message in messages) == 1
 
 
 def test_delete_item_integrity_error_returns_409(client, auth_headers):

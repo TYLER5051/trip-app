@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import jwt
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 import auth
 import models
@@ -65,6 +65,25 @@ def test_login_unknown_user(client, hash_verify_spy):
     assert r.status_code == 401
     assert r.json() == {"detail": "Неправильний логін або пароль"}
     hash_verify_spy.assert_called_once_with("password123", PASSWORD_FOR_TIMING)
+
+
+def test_login_rejects_129_character_password_before_sql_or_verification(client, db_session):
+    engine = db_session.get_bind()
+    statements = []
+
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        with patch.object(auth, "verify_password", wraps=auth.verify_password) as verify:
+            r = client.post("/login", data={"username": "test_user", "password": "ї" * 128 + " "})
+            verify.assert_not_called()
+    finally:
+        event.remove(engine, "before_cursor_execute", record_sql)
+
+    assert r.status_code == 422
+    assert statements == []
 
 
 @pytest.mark.parametrize(

@@ -1,13 +1,19 @@
-from pydantic import BaseModel, Field, ConfigDict, model_validator, field_validator
-from typing import List, Optional, Literal
+from pydantic import BaseModel, Field, ConfigDict, model_validator, field_validator, StringConstraints, AfterValidator
+from typing import List, Optional, Literal, Annotated
 from decimal import Decimal
 from uuid import UUID
 import datetime
 import json
 
+def reject_nul(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Текст не може містити NUL-символ")
+    return value
+
+SafeText = Annotated[str, AfterValidator(reject_nul)]
+
 class UserBase(BaseModel):
-    username: str = Field(min_length=3, max_length=30, pattern=r"^[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_-]+$")
-    model_config = ConfigDict(str_strip_whitespace=True)
+    username: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(min_length=3, max_length=30, pattern=r"^[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_-]+$")
 
 class UserCreate(UserBase):
     password: str = Field(min_length=8, max_length=128)
@@ -36,10 +42,9 @@ class UserMeResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 class UserUpdate(BaseModel):
-    username: Optional[str] = Field(default=None, min_length=3, max_length=30, pattern=r"^[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_-]+$")
-    avatar_color: Optional[str] = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
-    current_password: Optional[str] = Field(default=None)
-    model_config = ConfigDict(str_strip_whitespace=True)
+    username: Optional[Annotated[str, StringConstraints(strip_whitespace=True)]] = Field(default=None, min_length=3, max_length=30, pattern=r"^[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_-]+$")
+    avatar_color: Optional[Annotated[str, StringConstraints(strip_whitespace=True)]] = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    current_password: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("username")
     def validate_username(cls, name):
@@ -48,7 +53,7 @@ class UserUpdate(BaseModel):
         return name
 
 class CategoryBase(BaseModel):
-    name: str = Field(min_length=2, max_length=50)
+    name: SafeText = Field(min_length=2, max_length=50)
     model_config = ConfigDict(str_strip_whitespace=True)
 
 class CategoryCreate(CategoryBase):
@@ -64,9 +69,9 @@ class CategoryUpdate(CategoryBase):
     pass
 
 class ItemBase(BaseModel):
-    name: str = Field(min_length=2, max_length=100)
+    name: SafeText = Field(min_length=2, max_length=100)
     quantity: int = Field(default=1, ge=1, le=1000)
-    note: Optional[str] = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
     is_critical: bool = False
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -75,9 +80,9 @@ class ItemCreate(ItemBase):
     category_id: int
 
 class ItemUpdate(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    name: Optional[SafeText] = Field(default=None, min_length=2, max_length=100)
     quantity: Optional[int] = Field(default=None, ge=1, le=1000)
-    note: Optional[str] = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
     is_critical: Optional[bool] = None
     category_id: Optional[int] = Field(default=None, description="Нова категорія; null = не міняти")
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -113,7 +118,7 @@ class CopyItemResponse(BaseModel):
     message: str
 
 class TripBase(BaseModel):
-    title: str = Field(min_length=3, max_length=100)
+    title: SafeText = Field(min_length=3, max_length=100)
     start_date: Optional[datetime.date] = None
     end_date: Optional[datetime.date] = None
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -132,7 +137,7 @@ class TripCreate(TripBase):
     pass
 
 class TripUpdate(TripBase):
-    title: Optional[str] = Field(default=None, min_length=3, max_length=100)
+    title: Optional[SafeText] = Field(default=None, min_length=3, max_length=100)
     model_config = ConfigDict(str_strip_whitespace=True)
 
 class TripDetailResponse(TripBase):
@@ -184,14 +189,14 @@ class InviteTokenResponse(BaseModel):
     invite_token: str
 
 class PasswordChangeRequest(BaseModel):
-    old_password: str
+    old_password: str = Field(max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
 
 class TransferOwnerRequest(BaseModel):
     new_owner_id: int
 
 class DeleteAccountRequest(BaseModel):
-    current_password: str
+    current_password: str = Field(max_length=128)
 
 class ActivityResponse(BaseModel):
     id: int
@@ -223,11 +228,11 @@ class ActivityListResponse(BaseModel):
 
 class ContributionCreate(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
-    note: str | None = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
 
 class ContributionUpdate(BaseModel):
     amount: Optional[Decimal] = Field(gt=0, max_digits=12, decimal_places=2)
-    note: Optional[str] = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
 
 class ContributionResponse(BaseModel):
     id: int
@@ -247,12 +252,12 @@ class ExpenseShareResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 class ExpenseCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=100)
+    name: SafeText = Field(min_length=2, max_length=100)
     amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     paid_from_pool: bool = True
     paid_by_user_id: int | None = None
     shares: list[ExpenseShareRequest] = Field(min_length=1)
-    note: str | None = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
     def check_model(self):
@@ -266,12 +271,12 @@ class ExpenseCreate(BaseModel):
         return self
 
 class ExpenseUpdate(BaseModel):
-    name: Optional[str] = Field(min_length=2, max_length=100, default=None)
+    name: Optional[SafeText] = Field(min_length=2, max_length=100, default=None)
     amount: Optional[Decimal] = Field(gt=0, max_digits=12, decimal_places=2, default=None)
     paid_from_pool: Optional[bool] = None
     paid_by_user_id: Optional[int] = None
     shares: Optional[list[ExpenseShareRequest]] = Field(min_length=1, default=None)
-    note: Optional[str] = Field(default=None, max_length=200)
+    note: Optional[SafeText] = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
     def check_model(self):

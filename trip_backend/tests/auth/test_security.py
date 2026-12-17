@@ -86,11 +86,35 @@ def test_register_rejects_password_outside_length_limits(client, password, error
     assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
         (["body", "password"], error_type)
     ]
+    error, = r.json()["detail"]
+    assert set(error) == {"loc", "type", "msg", "ctx"}
+    ctx_key, limit = ("min_length", 8) if error_type == "string_too_short" else ("max_length", 128)
+    assert error["ctx"] == {ctx_key: limit}
+    assert password not in str(r.json())
+
+
+def test_register_422_does_not_echo_credentials_when_username_is_invalid(client):
+    password = "private-password-422-marker"
+    for username, error_type in (
+        ("private user 422", "string_pattern_mismatch"),
+        ("deleted_private_422", "value_error"),
+    ):
+        r = client.post("/register", json={"username": username, "password": password})
+        assert r.status_code == 422
+        body = r.json()
+        assert set(body) == {"detail"}
+        error, = body["detail"]
+        assert set(error) == {"loc", "type", "msg"}
+        assert error["loc"] == ["body", "username"]
+        assert error["type"] == error_type
+        assert password not in r.text
+        assert username not in r.text
 
 
 def test_register_valid_username_with_dash_underscore_ok(client):
-    r = client.post("/register", json={"username": "good-name_1", "password": COMMON_PASSWORD})
+    r = client.post("/register", json={"username": " good-name_1 ", "password": COMMON_PASSWORD})
     assert r.status_code == 200, r.text
+    assert r.json()["username"] == "good-name_1"
 
 
 # ---- межі quantity (схема + рівень БД) ----

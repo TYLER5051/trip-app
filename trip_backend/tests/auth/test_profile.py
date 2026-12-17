@@ -91,19 +91,30 @@ def test_me_counts_assigned_items(client, auth_headers):
 
 
 def test_me_change_password(client, auth_headers):
-    headers = auth_headers("traveller")
-    new_password = "ї" * 128
+    old_password = " old pass " + "ї" * 117 + " "
+    new_password = " new pass " + "ї" * 117 + " "
+    headers = auth_headers("traveller", password=old_password)
 
     r = client.patch(
         "/users/me/password",
-        json={"old_password": "wrong-old", "new_password": new_password},
+        json={"old_password": old_password + " ", "new_password": new_password},
+        headers=headers,
+    )
+    assert r.status_code == 422
+    assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
+        (["body", "old_password"], "string_too_long")
+    ]
+
+    r = client.patch(
+        "/users/me/password",
+        json={"old_password": old_password.strip(), "new_password": new_password},
         headers=headers,
     )
     assert r.status_code == 400
 
     r = client.patch(
         "/users/me/password",
-        json={"old_password": "password123", "new_password": new_password},
+        json={"old_password": old_password, "new_password": new_password},
         headers=headers,
     )
     assert r.status_code == 200
@@ -120,7 +131,10 @@ def test_me_change_password(client, auth_headers):
 
     # Старий пароль більше не працює, новий — працює.
     assert client.post(
-        "/login", data={"username": "traveller", "password": "password123"}
+        "/login", data={"username": "traveller", "password": old_password}
+    ).status_code == 401
+    assert client.post(
+        "/login", data={"username": "traveller", "password": new_password.strip()}
     ).status_code == 401
     assert client.post(
         "/login", data={"username": "traveller", "password": new_password}
@@ -317,7 +331,7 @@ def test_me_change_username_issues_new_token(client, auth_headers):
 
 def test_me_change_username_cyrillic_ok(client, auth_headers):
     headers = auth_headers("traveller")
-    r = _patch_me(client, headers, username="Олександр", current_password="password123")
+    r = _patch_me(client, headers, username=" Олександр ", current_password="password123")
     assert r.status_code == 200, r.text
     assert get_me(client, headers)["username"] == "Олександр"
 
@@ -330,10 +344,21 @@ def test_me_change_username_requires_current_password(client, auth_headers):
 
 
 def test_me_change_username_wrong_current_password(client, auth_headers):
-    headers = auth_headers("traveller")
-    r = _patch_me(client, headers, username="new_username", current_password="wrong-pass")
+    password = " " + "ї" * 62 + " " + "ї" * 63 + " "
+    headers = auth_headers("traveller", password=password)
+    r = _patch_me(client, headers, username="new_username", current_password=password + " ")
+    assert r.status_code == 422
+    assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
+        (["body", "current_password"], "string_too_long")
+    ]
+
+    r = _patch_me(client, headers, username="new_username", current_password=password.strip())
     assert r.status_code == 400
     assert r.json()["detail"] == "Невірний поточний пароль"
+
+    r = _patch_me(client, headers, username="new_username", current_password=password)
+    assert r.status_code == 200, r.text
+    assert r.json()["username"] == "new_username"
 
 
 def test_me_change_username_too_short_rejected(client, auth_headers):
@@ -362,7 +387,7 @@ def test_me_change_username_conflict(client, auth_headers):
 
 def test_me_update_avatar_color(client, auth_headers):
     headers = auth_headers("traveller")
-    r = _patch_me(client, headers, avatar_color="#42b883")
+    r = _patch_me(client, headers, avatar_color=" #42b883 ")
     assert r.status_code == 200, r.text
 
     me = get_me(client, headers)

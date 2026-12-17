@@ -44,12 +44,19 @@ def del_me(client, headers, password="password123"):
 
 
 def test_delete_requires_correct_password(client, auth_headers):
-    headers = auth_headers("traveller")
+    password = " " + "ї" * 62 + " " + "ї" * 63 + " "
+    headers = auth_headers("traveller", password=password)
     # невірний пароль -> 400, акаунт живий
-    assert _delete_json(client, headers, {"current_password": "wrong"}).status_code == 400
+    assert del_me(client, headers, password.strip()).status_code == 400
     # відсутній пароль -> 422 (валідація Pydantic)
     assert _delete_json(client, headers, {}).status_code == 422
+    r = del_me(client, headers, password + " ")
+    assert r.status_code == 422
+    assert [(error["loc"], error["type"]) for error in r.json()["detail"]] == [
+        (["body", "current_password"], "string_too_long")
+    ]
     assert client.get("/users/me", headers=headers).status_code == 200
+    assert del_me(client, headers, password).status_code == 200
 
 
 def test_owner_delete_requires_transfer(client, auth_headers):
