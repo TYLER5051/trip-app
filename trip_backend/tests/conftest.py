@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/..")
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import text, create_engine
 from sqlalchemy.engine import make_url
 from dotenv import load_dotenv
 
@@ -45,6 +45,25 @@ db_url = make_url(SQLALCHEMY_DATABASE_URL)
 if test_db_url.database == db_url.database or test_db_url.database != "test_trip_db":
     raise RuntimeError("TEST_DATABASE_URL задано не правильно")
 
+if test_db_url.port != 5432 or test_db_url.host not in ("localhost", "127.0.0.1") or test_db_url.query or test_db_url.drivername != "postgresql+psycopg":
+    raise RuntimeError("TEST_DATABASE_URL задано не правильно")
+
+def _assert_test_db(conn):
+    db_name = conn.execute(text("SELECT current_database()")).scalar()
+    if db_name != test_db_url.database:
+        raise RuntimeError(
+            f"Очікувалась тестова БД {test_db_url.database!r}, "
+            f"але current_database() = {db_name!r}"
+        )
+
+check_engine = create_engine(test_db_url)
+
+try:
+    with check_engine.connect() as conn:
+        _assert_test_db(conn)
+finally:
+    check_engine.dispose()
+
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 
 import main
@@ -58,16 +77,6 @@ main.app.state.limiter.enabled = False
 TABLES = ["activities", "expense_shares", "expenses", "contributions", "item_assignments", "items", "categories", "trip_users", "financial_transactions", "trips", "users"]
 
 SEQUENCED_TABLES = ["items", "categories", "financial_transactions", "trips", "users", "contributions", "expenses", "expense_shares"]
-
-
-def _assert_test_db(conn):
-    db_name = conn.execute(text("SELECT current_database()")).scalar()
-    if db_name != test_db_url.database:
-        raise RuntimeError(
-            f"Очікувалась тестова БД {test_db_url.database!r}, "
-            f"але current_database() = {db_name!r}"
-        )
-
 
 def _cleanup():
     """Очищає всі таблиці та скидає лічильники id (щоб id не росли між тестами)."""
