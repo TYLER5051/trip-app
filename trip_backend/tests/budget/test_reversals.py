@@ -1,5 +1,5 @@
 """API-тести скасування транзакцій."""
-from tests.budget.helpers import add_contribution, add_expense, dec, overview, settlement, finance_version, transactions, confirm, reverse_tx
+from tests.budget.helpers import add_contribution, add_expense, dec, overview, settlement, finance_version, transactions, confirm, reverse_tx, three_user_trip
 from tests.helpers import create_trip, join_trip, make_two_user_trip, user_id_of
 
 
@@ -75,14 +75,17 @@ def test_reverse_bank_payout_restores_bank(client, auth_headers):
 
 def test_reversal_full_restoration_of_settlement(client, auth_headers):
     """Після скасування всіх транзакцій рекомендація ідентична початковій."""
-    org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_fr", "user_fr")
-    add_contribution(client, trip["id"], "100.00", org)
-    add_contribution(client, trip["id"], "100.00", user)
-    add_expense(client, trip["id"], org, "Оренда", "300.00",
-                [{"user_id": oid, "amount": "150.00"}, {"user_id": uid, "amount": "150.00"}],
-                paid_from_pool=False, paid_by_user_id=oid)
+    org, user, _, trip, oid, uid = three_user_trip(client, auth_headers, "org_fr", "user_fr", "debtor_fr")
+    debtor_id = user_id_of(client, trip["id"], "debtor_fr", org)
+    add_contribution(client, trip["id"], "30.00", org)
+    add_contribution(client, trip["id"], "70.00", user)
+    add_expense(client, trip["id"], user, "Оренда", "50.00", [{"user_id": debtor_id, "amount": "50.00"}],
+                paid_from_pool=False, paid_by_user_id=uid)
 
     original = settlement(client, trip["id"], org)
+    assert [(p["user"]["id"], dec(p["amount"])) for p in original["bank_payouts"]] == [
+        (oid, dec("30.00")), (uid, dec("70.00")),
+    ]
     st = original
     tx_ids = []
     for p in st["bank_payouts"]:
@@ -105,11 +108,7 @@ def test_reversal_full_restoration_of_settlement(client, auth_headers):
         assert r.status_code == 200, r.text
 
     restored = settlement(client, trip["id"], org)
-    assert dec(restored["bank_balance"]) == dec(original["bank_balance"])
-    assert {p["user"]["id"]: dec(p["amount"]) for p in restored["bank_payouts"]} == \
-        {p["user"]["id"]: dec(p["amount"]) for p in original["bank_payouts"]}
-    assert [(t["from_user"]["id"], t["to_user"]["id"], dec(t["amount"])) for t in restored["transfers"]] == \
-        [(t["from_user"]["id"], t["to_user"]["id"], dec(t["amount"])) for t in original["transfers"]]
+    assert restored == {**original, "finance_version": original["finance_version"] + 2 * len(tx_ids)}
 
 
 

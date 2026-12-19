@@ -8,12 +8,19 @@
   - банк не повинен піти в мінус: зменшення/видалення внеску, що виснажує банк, заборонене.
 """
 from decimal import Decimal
-from tests.helpers import create_trip, join_trip, owner_id
+
+from sqlalchemy import event
+
+from database import engine
+from tests.helpers import create_trip, join_trip, owner_id, trip_detail
 from tests.budget.helpers import (
     add_contribution,
+    add_expense,
     budget_list,
+    delete_account,
     overview,
     dec,
+    finance_version,
 )
 
 
@@ -81,11 +88,20 @@ def test_archived_trip_rejects_mutations(client, auth_headers):
 def test_update_own_contribution(client, auth_headers):
     org = auth_headers("org_c")
     trip = create_trip(client, org)
-    c = add_contribution(client, trip["id"], "50.00", org)
+    c = add_contribution(client, trip["id"], "50.00", org, note="Початкова примітка")
+    url = f"/trips/{trip['id']}/budget/contributions/{c['id']}"
 
-    r = client.patch(f"/trips/{trip['id']}/budget/contributions/{c['id']}", json={"amount": "80.00"}, headers=org)
+    r = client.patch(url, json={"amount": "80.00"}, headers=org)
     assert r.status_code == 200, r.text
-    assert r.json()["amount"] == "80.00"
+    assert r.json() == {**c, "amount": "80.00"}
+
+    for note in ("Оновлена примітка", None):
+        r = client.patch(url, json={"note": note}, headers=org)
+        assert r.status_code == 200, r.text
+        expected = {**c, "amount": "80.00", "note": note}
+        assert r.json() == expected
+        assert budget_list(client, trip["id"], org)["contributions"] == [expected]
+
     assert dec(overview(client, trip["id"], org)["bank_balance"]) == Decimal("80.00")
 
 
@@ -126,65 +142,53 @@ def test_delete_own_contribution(client, auth_headers):
     assert dec(overview(client, trip["id"], org)["bank_balance"]) == Decimal("0")
 
 
-def test_delete_contribution_cannot_overdraw_bank(client, auth_headers):
+def _funded_expense(client, auth_headers):
     org = auth_headers("org_c")
     user = auth_headers("user_c")
-    trip = create_trip(client, org)
-    join_trip(client, trip["id"], user, org)
-    oid = owner_id(client, trip["id"], org)
+    trip_id = create_trip(client, org)["id"]
+    join_trip(client, trip_id, user, org)
+    oid = owner_id(client, trip_id, org)
+    contribution = add_contribution(client, trip_id, "100.00", user)
+    add_expense(client, trip_id, org, "Повний банк", "100.00", [{"user_id": oid, "amount": "100.00"}])
+    return org, user, trip_id, contribution
 
-    add_contribution(client, trip["id"], "100.00", user)  # єдині гроші в банку
-    r = client.post(
-        f"/trips/{trip['id']}/budget/expenses",
-        json={
-            "name": "Повний банк",
-            "amount": "100.00",
-            "paid_from_pool": True,
-            "paid_by_user_id": None,
-            "shares": [{"user_id": oid, "amount": "100.00"}],
-        },
-        headers=org,
-    )
-    assert r.status_code == 200, r.text
 
-    c = budget_list(client, trip["id"], org)["contributions"][0]
-    # видалення внеску виснажило б банк у мінус
-    r = client.delete(f"/trips/{trip['id']}/budget/contributions/{c['id']}", headers=user)
-    assert r.status_code == 400
+def _assert_overdraw_rejected(client, response, trip_id, org, contribution, version):
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Недостатньо коштів у банку. Поповніть банк або позначте оплату як особисту"
+    assert budget_list(client, trip_id, org)["contributions"] == [contribution]
+    assert dec(overview(client, trip_id, org)["bank_balance"]) == dec("0.00")
+    assert finance_version(trip_id) == version
+
+
+def test_delete_contribution_cannot_overdraw_bank(client, auth_headers):
+    org, user, trip_id, c = _funded_expense(client, auth_headers)
+    version = finance_version(trip_id)
+    r = client.delete(f"/trips/{trip_id}/budget/contributions/{c['id']}", headers=user)
+    _assert_overdraw_rejected(client, r, trip_id, org, c, version)
 
 
 def test_update_contribution_cannot_overdraw_bank(client, auth_headers):
-    org = auth_headers("org_c")
-    user = auth_headers("user_c")
-    trip = create_trip(client, org)
-    join_trip(client, trip["id"], user, org)
-    oid = owner_id(client, trip["id"], org)
-
-    c = add_contribution(client, trip["id"], "100.00", user)
-    r = client.post(
-        f"/trips/{trip['id']}/budget/expenses",
-        json={
-            "name": "Повний банк",
-            "amount": "100.00",
-            "paid_from_pool": True,
-            "paid_by_user_id": None,
-            "shares": [{"user_id": oid, "amount": "100.00"}],
-        },
-        headers=org,
-    )
-    assert r.status_code == 200, r.text
-
-    r = client.patch(f"/trips/{trip['id']}/budget/contributions/{c['id']}", json={"amount": "50.00"}, headers=user)
-    assert r.status_code == 400
+    org, user, trip_id, c = _funded_expense(client, auth_headers)
+    version = finance_version(trip_id)
+    r = client.patch(f"/trips/{trip_id}/budget/contributions/{c['id']}", json={"amount": "50.00"}, headers=user)
+    _assert_overdraw_rejected(client, r, trip_id, org, c, version)
 
 
-def test_update_contribution_requires_amount(client, auth_headers):
-    # amount у ContributionUpdate обов'язковий (без default), тож пустий PATCH → 422
+def test_update_contribution_rejects_empty_patch_and_null_amount(client, auth_headers):
     org = auth_headers("org_c")
     trip = create_trip(client, org)
-    c = add_contribution(client, trip["id"], "50.00", org)
-    r = client.patch(f"/trips/{trip['id']}/budget/contributions/{c['id']}", json={}, headers=org)
-    assert r.status_code == 422
+    trip_id = trip["id"]
+    c = add_contribution(client, trip_id, "50.00", org, note="Початкова примітка")
+    url = f"/trips/{trip_id}/budget/contributions/{c['id']}"
+    before = budget_list(client, trip_id, org)
+    version = finance_version(trip_id)
+
+    for payload, status in (({}, 400), ({"amount": None, "note": None}, 422)):
+        r = client.patch(url, json=payload, headers=org)
+        assert r.status_code == status, (payload, r.text)
+        assert budget_list(client, trip_id, org) == before
+        assert finance_version(trip_id) == version
 
 
 def test_budget_list_pagination_newest_first(client, auth_headers):
@@ -200,6 +204,57 @@ def test_budget_list_pagination_newest_first(client, auth_headers):
 
     data = budget_list(client, trip["id"], org, limit=1, offset=1)
     assert data["contributions"][0]["amount"] == "10.00"
+
+
+def test_budget_list_loads_inactive_contributors_without_n_plus_one(client, auth_headers):
+    org = auth_headers("org_qc")
+    trip_id = create_trip(client, org)["id"]
+    expected = []
+
+    def add_inactive_contributor(index):
+        username = f"contributor_{index}"
+        user = auth_headers(username)
+        join_trip(client, trip_id, user, org)
+        record = add_contribution(client, trip_id, f"{index + 1}.01", user, note=username)
+        if index % 2:
+            r = delete_account(client, user)
+        else:
+            r = client.delete(f"/trips/{trip_id}/leave", headers=user)
+        assert r.status_code == 200, r.text
+        expected.insert(0, (record, bool(index % 2)))
+
+    def measure_list():
+        assert trip_detail(client, trip_id, org)["participants"] == []
+        statements = []
+
+        def record_sql(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            result = budget_list(client, trip_id, org)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+        assert result["total"] == len(expected)
+        assert result["expenses"] == []
+        assert len(result["contributions"]) == len(expected)
+        for actual, (record, deleted) in zip(result["contributions"], expected):
+            if deleted:
+                user = actual["user"]
+                assert user["username"].startswith(f"deleted_{record['user']['id']}_")
+                record = {**record, "user": {**record["user"], "username": user["username"], "avatar_color": None}}
+            assert actual == record
+        return len(statements)
+
+    for index in range(2):
+        add_inactive_contributor(index)
+    small = measure_list()
+    for index in range(2, 8):
+        add_inactive_contributor(index)
+    large = measure_list()
+    counts = f"GET /budget SQL: 2 contributions = {small}; 8 contributions = {large}"
+    print(counts)
+    assert 0 < small == large, counts
 
 
 def test_contribution_logged_to_activity(client, auth_headers):

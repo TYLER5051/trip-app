@@ -2,8 +2,8 @@
 import uuid
 from decimal import Decimal
 
-from tests.budget.helpers import add_contribution, add_expense, dec, finance_version, overview, settlement, transactions, confirm, reverse_tx, delete_account
-from tests.helpers import join_trip, make_two_user_trip
+from tests.budget.helpers import add_contribution, add_expense, dec, finance_version, overview, settlement, transactions, confirm, reverse_tx, delete_account, three_user_trip
+from tests.helpers import join_trip, make_two_user_trip, user_id_of
 
 
 def test_settlement_exceeds_recommendation_400(client, auth_headers):
@@ -270,23 +270,39 @@ def test_settlement_payload_validation_422(client, auth_headers):
 
 
 def test_partial_payout_updates_recommendation(client, auth_headers):
-    """Часткова виплата оновлює рекомендацію наступного розрахунку."""
-    org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_pp", "user_pp")
-    add_contribution(client, trip["id"], "100.00", org)
-    add_contribution(client, trip["id"], "100.00", user)
-    add_expense(client, trip["id"], org, "Оренда", "300.00",
-                [{"user_id": oid, "amount": "150.00"}, {"user_id": uid, "amount": "150.00"}],
-                paid_from_pool=False, paid_by_user_id=oid)
+    org, user, _, trip, oid, uid = three_user_trip(client, auth_headers, "org_pp", "user_pp", "debtor_pp")
+    tid = trip["id"]
+    debtor_id = user_id_of(client, tid, "debtor_pp", org)
+    add_contribution(client, tid, "50.01", org)
+    add_contribution(client, tid, "49.99", user)
+    add_expense(client, tid, user, "Оренда", "40.00", [{"user_id": debtor_id, "amount": "40.00"}],
+                paid_from_pool=False, paid_by_user_id=uid)
 
-    st = settlement(client, trip["id"], org)
-    r = confirm(client, trip["id"], org, "bank_payout", None, oid, "100.00", st["finance_version"])
-    assert r.status_code == 200, r.text
-
-    st = settlement(client, trip["id"], org)
+    st = settlement(client, tid, org)
     assert dec(st["bank_balance"]) == dec("100.00")
-    # після часткової виплати лишилося: org net=150, user net=-50 → repayment 50
-    got = [(t["from_user"]["id"], t["to_user"]["id"], dec(t["amount"])) for t in st["transfers"]]
-    assert got == [(uid, oid, dec("50.00"))]
+    initial_transfers = st["transfers"]
+    assert [(t["from_user"]["id"], t["to_user"]["id"], dec(t["amount"])) for t in initial_transfers] == [
+        (debtor_id, uid, dec("40.00")),
+    ]
+
+    steps = [
+        ([(oid, "50.01"), (uid, "49.99")], "10.01", "89.99"),
+        ([(oid, "40.00"), (uid, "49.99")], "40.00", "49.99"),
+        ([(uid, "49.99")], "49.99", "0.00"),
+    ]
+    for expected, amount, remaining in steps:
+        assert [(p["user"]["id"], dec(p["amount"])) for p in st["bank_payouts"]] == [
+            (user_id, dec(value)) for user_id, value in expected
+        ]
+        version = st["finance_version"]
+        r = confirm(client, tid, org, "bank_payout", None, expected[0][0], amount, version)
+        assert r.status_code == 200, r.text
+        st = settlement(client, tid, org)
+        assert st["finance_version"] == version + 1
+        assert dec(st["bank_balance"]) == dec(remaining)
+        assert st["transfers"] == initial_transfers
+
+    assert st["bank_payouts"] == []
 
 
 # ===========================================================================
@@ -327,18 +343,28 @@ def test_settlement_stale_version_409(client, auth_headers):
     org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_sv", "user_sv")
     add_contribution(client, trip["id"], "100.00", org)
     add_contribution(client, trip["id"], "100.00", user)
-    add_expense(client, trip["id"], org, "Обід", "100.00",
-                [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
+    expense = add_expense(client, trip["id"], org, "Обід", "100.00",
+                          [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
 
     st = settlement(client, trip["id"], org)
     stale_version = st["finance_version"]
 
-    # Змінюємо фінанси: новий внесок піднімає finance_version
-    add_contribution(client, trip["id"], "10.00", user)
+    r = client.patch(f"/trips/{trip['id']}/budget/expenses/{expense['id']}", json={
+        "shares": [{"user_id": oid, "amount": "40.01"}, {"user_id": uid, "amount": "59.99"}],
+    }, headers=org)
+    assert r.status_code == 200, r.text
+    fresh = settlement(client, trip["id"], org)
+    assert fresh["finance_version"] == stale_version + 1
+    assert fresh["bank_balance"] == st["bank_balance"]
+    assert [(p["user"]["id"], dec(p["amount"])) for p in fresh["bank_payouts"]] == [
+        (oid, dec("59.99")), (uid, dec("40.01")),
+    ]
 
     r = confirm(client, trip["id"], org, "bank_payout", None, uid, "50.00", stale_version)
     assert r.status_code == 409, r.text
     assert "Фінансові дані змінилися" in r.json()["detail"]
+    r = confirm(client, trip["id"], org, "bank_payout", None, uid, "40.02", fresh["finance_version"])
+    assert r.status_code == 400, r.text
     # жодної транзакції не створено, версія не змінилась після відхилення
     assert len(transactions(client, trip["id"], org)) == 0
     assert finance_version(trip["id"]) == stale_version + 1
@@ -388,7 +414,14 @@ def test_partial_bank_payout_then_repayment(client, auth_headers):
     r = confirm(client, trip["id"], org, "bank_payout", None, oid, "200.00", st["finance_version"])
     assert r.status_code == 200, r.text
     st = settlement(client, trip["id"], org)
-    r = confirm(client, trip["id"], org, "repayment", uid, oid, "50.00", st["finance_version"])
+    r = confirm(client, trip["id"], org, "repayment", uid, oid, "20.01", st["finance_version"])
+    assert r.status_code == 200, r.text
+    st = settlement(client, trip["id"], org)
+    assert st["bank_payouts"] == []
+    assert [(t["from_user"]["id"], t["to_user"]["id"], dec(t["amount"])) for t in st["transfers"]] == [
+        (uid, oid, dec("29.99")),
+    ]
+    r = confirm(client, trip["id"], org, "repayment", uid, oid, "29.99", st["finance_version"])
     assert r.status_code == 200, r.text
 
     ov = overview(client, trip["id"], org)

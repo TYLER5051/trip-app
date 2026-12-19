@@ -141,6 +141,38 @@ def test_finance_lock_order(client, auth_headers, locked_requests, operation):
     assert_outcome(results, (200, 200), check_state(final_state))
 
 
+def test_overview_holds_trip_lock_through_expense_balance_calculation(client, auth_headers, locked_requests):
+    owner, _, trip, oid, uid = make_two_user_trip(client, auth_headers)
+    tid = trip["id"]
+    url = f"/trips/{tid}/budget"
+    add_contribution(client, tid, "100.00", owner)
+    expense = add_expense(client, tid, owner, "Обід", "40.00", [{"user_id": oid, "amount": "40.00"}])
+    before = overview(client, tid, owner)
+    version = finance_version(tid)
+
+    def read(api):
+        return api.get(f"{url}/overview", headers=owner)
+
+    def edit(api):
+        return api.patch(f"{url}/expenses/{expense['id']}", headers=owner, json={
+            "amount": "60.01", "shares": [{"user_id": uid, "amount": "60.01"}],
+        })
+
+    results = locked_requests(read, edit, hold=(budget, "compute_balances"))
+    assert_outcome(results, (200, 200))
+    assert results[0].response.json() == before
+    assert finance_version(tid) == version + 1
+
+    after = overview(client, tid, owner)
+    assert dec(before["bank_balance"]) == dec("60.00")
+    assert dec(after["bank_balance"]) == dec("39.99")
+    assert dec(after["total_expenses"]) == dec("60.01")
+    assert {p["user"]["id"]: (dec(p["share_costs"]), dec(p["net"])) for p in after["participants"]} == {
+        oid: (dec("0.00"), dec("100.00")),
+        uid: (dec("60.01"), dec("-60.01")),
+    }
+
+
 def test_password_change_precedes_post_lock_finance_authorization(client, auth_headers, locked_requests):
     owner, member, trip, _, _ = make_two_user_trip(client, auth_headers)
     tid = trip["id"]

@@ -4,7 +4,7 @@
 Формули:
   - bank = внески - оплати з банку;
   - net учасника = contributed + paid_by_self - share_costs;
-  - settlement: гроші з банку йдуть кредиторам пропорційно net (r = min(1, bank/sum_pos)),
+  - settlement: банк погашає додатні net за зростанням user_id,
     борги перекриваються переказами «боржник -> кредитор» (greedy).
 """
 from tests.helpers import create_trip, join_trip, owner_id, user_id_of

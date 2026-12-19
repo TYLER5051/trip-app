@@ -9,13 +9,14 @@
   - редагувати/видаляти витрату може лише її автор або організатор;
   - PATCH зі зміною суми без нових часток заборонений (400).
 """
-from tests.helpers import create_trip, join_trip, owner_id, user_id_of
+from tests.helpers import create_trip, join_trip, make_two_user_trip, owner_id, user_id_of
 from tests.budget.helpers import (
     add_contribution,
     add_expense,
     budget_list,
     overview,
     dec,
+    finance_version,
 )
 
 
@@ -240,12 +241,86 @@ def test_update_only_name_ok(client, auth_headers):
     trip = create_trip(client, org)
     add_contribution(client, trip["id"], "50.00", org)
     oid = owner_id(client, trip["id"], org)
-    e = add_expense(client, trip["id"], org, "Обід", "50.00", [{"user_id": oid, "amount": "50.00"}])
+    e = add_expense(client, trip["id"], org, "Обід", "50.00", [{"user_id": oid, "amount": "50.00"}],
+                    note="Початкова примітка")
+    url = f"/trips/{trip['id']}/budget/expenses/{e['id']}"
 
-    r = client.patch(f"/trips/{trip['id']}/budget/expenses/{e['id']}", json={"name": "Вечеря"}, headers=org)
+    r = client.patch(url, json={"name": "Вечеря"}, headers=org)
     assert r.status_code == 200, r.text
-    assert r.json()["name"] == "Вечеря"
-    assert r.json()["amount"] == "50.00"
+    assert r.json() == {**e, "name": "Вечеря"}
+
+    for note in ("Оновлена примітка", None):
+        r = client.patch(url, json={"note": note}, headers=org)
+        assert r.status_code == 200, r.text
+        expected = {**e, "name": "Вечеря", "note": note}
+        assert r.json() == expected
+        assert budget_list(client, trip["id"], org)["expenses"] == [expected]
+
+
+def test_update_expense_rejects_empty_patch_and_non_nullable_fields(client, auth_headers):
+    org = auth_headers("org_e")
+    trip = create_trip(client, org)
+    trip_id = trip["id"]
+    oid = owner_id(client, trip_id, org)
+    e = add_expense(client, trip_id, org, "Обід", "50.00", [{"user_id": oid, "amount": "50.00"}],
+                    paid_from_pool=False, paid_by_user_id=oid, note="Початкова примітка")
+    url = f"/trips/{trip_id}/budget/expenses/{e['id']}"
+    before = budget_list(client, trip_id, org)
+    version = finance_version(trip_id)
+
+    r = client.patch(url, json={}, headers=org)
+    assert r.status_code == 400, r.text
+    assert budget_list(client, trip_id, org) == before
+    assert finance_version(trip_id) == version
+
+    for field in ("amount", "name", "shares", "paid_from_pool"):
+        r = client.patch(url, json={field: None, "note": None}, headers=org)
+        assert r.status_code == 422, (field, r.text)
+        assert budget_list(client, trip_id, org) == before
+        assert finance_version(trip_id) == version
+
+
+def test_update_expense_resolves_payer_after_merging_fields(client, auth_headers):
+    org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_e", "user_e")
+    trip_id = trip["id"]
+    add_contribution(client, trip_id, "100.00", user)
+    shares = [{"user_id": oid, "amount": "50.00"}]
+    expense = add_expense(client, trip_id, org, "Обід", "50.00", shares,
+                          paid_from_pool=False, paid_by_user_id=oid, note="Початкова примітка")
+    url = f"/trips/{trip_id}/budget/expenses/{expense['id']}"
+    r = client.delete(f"/trips/{trip_id}/leave", headers=user)
+    assert r.status_code == 200, r.text
+
+    r = client.patch(url, json={"paid_from_pool": False}, headers=org)
+    assert r.status_code == 200, r.text
+    assert r.json() == expense
+
+    before = budget_list(client, trip_id, org)
+    version = finance_version(trip_id)
+    for payer in (None, uid):
+        payload = {"paid_by_user_id": payer, "note": None}
+        r = client.patch(url, json=payload, headers=org)
+        assert r.status_code == 400, (payload, r.text)
+        assert budget_list(client, trip_id, org) == before
+        assert finance_version(trip_id) == version
+
+    r = client.patch(url, json={"paid_from_pool": True}, headers=org)
+    assert r.status_code == 200, r.text
+    pooled = {**expense, "paid_from_pool": True, "paid_by_user": None}
+    assert r.json() == pooled
+
+    before = budget_list(client, trip_id, org)
+    version = finance_version(trip_id)
+    assert before["expenses"] == [pooled]
+    r = client.patch(url, json={"paid_from_pool": False}, headers=org)
+    assert r.status_code == 400, r.text
+    assert budget_list(client, trip_id, org) == before
+    assert finance_version(trip_id) == version
+
+    r = client.patch(url, json={"paid_from_pool": False, "paid_by_user_id": oid}, headers=org)
+    assert r.status_code == 200, r.text
+    assert r.json() == expense
+    assert budget_list(client, trip_id, org)["expenses"] == [expense]
 
 
 def test_update_amount_without_shares_400(client, auth_headers):
@@ -259,9 +334,13 @@ def test_update_amount_without_shares_400(client, auth_headers):
     add_contribution(client, trip["id"], "200.00", org)
     e = add_expense(client, trip["id"], org, "Продукти", "100.00",
                     [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
+    before = budget_list(client, trip["id"], org)
+    version = finance_version(trip["id"])
     # змінювати суму без нових часток не можна (сума часток розходиться)
     r = client.patch(f"/trips/{trip['id']}/budget/expenses/{e['id']}", json={"amount": "120.00"}, headers=org)
     assert r.status_code == 400
+    assert budget_list(client, trip["id"], org) == before
+    assert finance_version(trip["id"]) == version
 
 
 def test_full_share_replacement(client, auth_headers):
@@ -275,9 +354,16 @@ def test_full_share_replacement(client, auth_headers):
     add_contribution(client, trip["id"], "200.00", org)
     e = add_expense(client, trip["id"], org, "Обід", "100.00",
                     [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
+    url = f"/trips/{trip['id']}/budget/expenses/{e['id']}"
+    before = budget_list(client, trip["id"], org)
+    version = finance_version(trip["id"])
 
-    r = client.patch(f"/trips/{trip['id']}/budget/expenses/{e['id']}",
-                     json={"shares": [{"user_id": oid, "amount": "100.00"}]}, headers=org)
+    r = client.patch(url, json={"shares": [{"user_id": oid, "amount": "90.00"}]}, headers=org)
+    assert r.status_code == 400, r.text
+    assert budget_list(client, trip["id"], org) == before
+    assert finance_version(trip["id"]) == version
+
+    r = client.patch(url, json={"shares": [{"user_id": oid, "amount": "100.00"}]}, headers=org)
     assert r.status_code == 200, r.text
     assert len(r.json()["shares"]) == 1
     assert r.json()["shares"][0]["user"]["username"] == "org_e"

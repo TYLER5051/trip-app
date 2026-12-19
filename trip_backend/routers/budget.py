@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 
 from database import get_db
 from deps import get_current_user, get_accessible_trip, ensure_active_trip, user_is_member, ensure_trip_access
@@ -112,37 +112,26 @@ def _compute_settlement(balances: list[schemas.ParticipantBalance], bank_balance
         for p in balances
     }
 
-    creditors = [item for item in working.values() if item["net"] > Decimal("0")]
-    sum_pos = sum((item["net"] for item in creditors), Decimal("0"))
+    creditors = sorted([item for item in working.values() if item["net"] > Decimal("0")], key=lambda x: x["user"].id)
 
     bank_payouts: list[schemas.BankPayout] = []
+    remaining_bank = bank_balance
 
-    if bank_balance > Decimal("0") and sum_pos > Decimal("0"):
-        ratio = Decimal("1") if bank_balance >= sum_pos else bank_balance / sum_pos
-        raw_payouts = []
-
-        for item in creditors:
-            payout = item["net"] * ratio
-            rounded_payout = payout.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-            raw_payouts.append({
-                "item": item,
-                "payout": payout,
-                "rounded_payout": rounded_payout,
-                "remainder": payout - rounded_payout
-            })
-
-        total_payouts = sum((p["rounded_payout"] for p in raw_payouts), Decimal("0"))
-        diff = min(bank_balance, sum_pos) - total_payouts
-        coins = int(diff/Decimal("0.01"))
-
-        raw_payouts.sort(key=lambda x: (-x["remainder"], x["item"]["user"].id))
-        for p in raw_payouts[:coins]:
-            p["rounded_payout"] += Decimal("0.01")
-
-        for p in raw_payouts:
-            if p["rounded_payout"] > Decimal("0"):
-                p["item"]["net"] -= p["rounded_payout"]
-                bank_payouts.append(schemas.BankPayout(user=p["item"]["user"], amount=p["rounded_payout"], is_former=p["item"]["is_former"], is_deleted=p["item"]["is_deleted"]))
+    for creditor in creditors:
+        payout = min(remaining_bank, creditor["net"])
+        if remaining_bank > Decimal("0.00"):
+            bank_payouts.append(
+                schemas.BankPayout(
+                    user=creditor["user"],
+                    amount=payout,
+                    is_former=creditor["is_former"],
+                    is_deleted=creditor["is_deleted"]
+                )
+            )
+            remaining_bank -= payout
+            creditor["net"] -= payout
+        else:
+            break
 
     debtors = [
         {"user": item["user"], "amount": abs(item["net"]), "is_former": item["is_former"], "is_deleted": item["is_deleted"]}
@@ -318,6 +307,7 @@ def list_budget(
     total = contributions_q.count() + expenses_q.count()
     contributions = (
         contributions_q
+        .options(selectinload(models.Contribution.user))
         .order_by(models.Contribution.created_at.desc(), models.Contribution.id.desc())
         .offset(offset).limit(limit).all()
     )
@@ -343,7 +333,11 @@ def get_budget_overview(
     trip_id: int,
     db: Session = Depends(get_db),
     trip: models.Trip = Depends(get_accessible_trip),
+    current_user: models.User = Depends(get_current_user)
 ):
+    lock_trip(db, trip)
+    ensure_trip_access(db, trip, current_user)
+
     return compute_balances(db, trip)
 
 
@@ -700,9 +694,9 @@ def update_expense(
     if not fields:
         raise HTTPException(status_code=400, detail="Немає даних для оновлення")
 
-    amount = fields["amount"] if "amount" in fields else expense.amount
-    paid_from_pool = fields["paid_from_pool"] if fields.get("paid_from_pool") is not None else expense.paid_from_pool
-    paid_by_user_id = fields["paid_by_user_id"] if "paid_by_user_id" in fields else expense.paid_by_user_id
+    amount = fields.get("amount", expense.amount)
+    paid_from_pool = fields.get("paid_from_pool", expense.paid_from_pool)
+    paid_by_user_id = fields.get("paid_by_user_id", expense.paid_by_user_id)
 
     if paid_from_pool:
         paid_by_user_id = None
@@ -710,7 +704,7 @@ def update_expense(
         if paid_by_user_id is None:
             raise HTTPException(status_code=400, detail="Для особистої оплати потрібно вказати платника")
         if not _is_active_financial_user(trip, paid_by_user_id):
-            raise HTTPException(status_code=400, detail="Не можна змінювати внесок колишнього або видаленого учасника")
+            raise HTTPException(status_code=400, detail="Платником має бути активний учасник поїздки")
 
     if "shares" in fields:
         _split_check(trip, amount, paid_by_user_id, payload.shares)

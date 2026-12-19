@@ -1,7 +1,7 @@
 """Unit-тести _compute_settlement (чисто функціональні, без БД і моків).
 
 Перевіряються бізнес-властивості розрахунку на рівні вхід/вихід:
-  - largest remainder: залишки від ROUND_DOWN роздаються по копійці кредиторам;
+  - послідовні виплати кредиторам за зростанням user_id;
   - точність до копійок (2 знаки) для всіх payout/transfer;
   - детермінованість (незалежність від порядку входу);
   - фінансові інваріанти: банк розходиться рівно, борги покриваються, кожен учасник
@@ -31,51 +31,46 @@ def _nets(pairs):
     return [_pb(uid, net) for uid, net in pairs]
 
 
-ROUNDING_CASES = [
-    # банк 100, sum_pos=140 (ratio 5/7): залишок у 1 копійку йде найбільшій дробовій частці
-    (Decimal("100.00"), [(1, "90.00"), (2, "50.00"), (3, "-40.00")],
-     {1: Decimal("64.29"), 2: Decimal("35.71")}),
-    # банк 10, sum_pos=12 (ratio 5/6)
-    (Decimal("10.00"), [(1, "7.00"), (2, "5.00"), (3, "-2.00")],
-     {1: Decimal("5.83"), 2: Decimal("4.17")}),
-    # банк 100, три кредитори, два залишки: tie за remainder розрубається за id
-    (Decimal("100.00"), [(1, "40.00"), (2, "40.00"), (3, "42.00"), (4, "-22.00")],
-     {1: Decimal("32.79"), 2: Decimal("32.79"), 3: Decimal("34.42")}),
+PAYOUT_CASES = [
+    (Decimal("100.00"), [(2, "90.00"), (1, "50.00"), (3, "-40.00")],
+     [(1, Decimal("50.00")), (2, Decimal("50.00"))]),
+    (Decimal("0.01"), [(1, "0.02"), (2, "0.03"), (3, "-0.04")],
+     [(1, Decimal("0.01"))]),
+    (Decimal("80.03"), [(3, "42.00"), (1, "40.01"), (4, "-41.99"), (2, "40.01")],
+     [(1, Decimal("40.01")), (2, Decimal("40.01")), (3, Decimal("0.01"))]),
 ]
 
-ROUNDING_IDS = ["ratio_5_7", "ratio_5_6", "three_creditors_two_coins"]
+PAYOUT_IDS = ["lower_id_first", "one_cent_bank", "one_cent_left_for_third"]
 
 INVARIANT_CASES = [
     (Decimal("0.00"), [(1, "-5.00"), (2, "5.00")]),                    # чистий борг, банку немає
-    (Decimal("100.00"), [(1, "90.00"), (2, "50.00"), (3, "-40.00")]),  # часткове покриття банком
-    (Decimal("200.00"), [(1, "250.00"), (2, "-50.00")]),               # ratio 0.8
-    (Decimal("50.00"), [(1, "30.00"), (2, "20.00")]),                 # банк покриває все
+    (Decimal("200.00"), [(1, "250.00"), (2, "-50.00")]),
+    (Decimal("50.00"), [(1, "30.00"), (2, "20.00")]),
+    (Decimal("60.00"), [(1, "30.00"), (2, "20.00")]),
     (Decimal("64.29"), [(1, "90.00"), (2, "50.00"), (3, "-40.00"), (4, "-35.71")]),
 ]
 
-INVARIANT_IDS = ["pure_credit", "partial_bank", "ratio_8", "full_coverage",
-                 "fractional_cents"]
+INVARIANT_IDS = ["zero_bank", "partial_bank", "full_coverage", "surplus_bank",
+                 "exact_cents"]
 
 
-@pytest.mark.parametrize("bank,nets,expected", ROUNDING_CASES, ids=ROUNDING_IDS)
-def test_settlement_largest_remainder_payouts(bank, nets, expected):
-    """Кожна копійка банку потрапляє кредитору з найбільшою дробовою часткою."""
+@pytest.mark.parametrize("bank,nets,expected", PAYOUT_CASES, ids=PAYOUT_IDS)
+def test_settlement_sequential_payouts(bank, nets, expected):
     st = _compute_settlement(_nets(nets), bank, 1)
-    got = {p.user.id: p.amount for p in st.bank_payouts}
+    got = [(p.user.id, p.amount) for p in st.bank_payouts]
     assert got == expected
 
 
-@pytest.mark.parametrize("bank,nets,expected", ROUNDING_CASES, ids=ROUNDING_IDS)
-def test_settlement_precision_to_kopecks(bank, nets, expected):
-    """Усі суми payout і transfer — рівно 2 знаки після коми."""
+@pytest.mark.parametrize("bank,nets", [(bank, nets) for bank, nets, _ in PAYOUT_CASES], ids=PAYOUT_IDS)
+def test_settlement_precision_to_kopecks(bank, nets):
     st = _compute_settlement(_nets(nets), bank, 1)
     amounts = [p.amount for p in st.bank_payouts] + [t.amount for t in st.transfers]
     for amount in amounts:
         assert amount == amount.quantize(Decimal("0.01"))
 
 
-@pytest.mark.parametrize("bank,nets,expected", ROUNDING_CASES, ids=ROUNDING_IDS)
-def test_settlement_deterministic(bank, nets, expected):
+@pytest.mark.parametrize("bank,nets", [(bank, nets) for bank, nets, _ in PAYOUT_CASES], ids=PAYOUT_IDS)
+def test_settlement_deterministic(bank, nets):
     """Один і той самий вхід дає ідентичний результат незалежно від порядку учасників."""
     a = _compute_settlement(_nets(nets), bank, 1)
     b = _compute_settlement(_nets(list(reversed(nets))), bank, 1)
@@ -87,6 +82,7 @@ def test_settlement_financial_invariants(bank, nets):
     """Глобальні інваріанти: банк розходиться рівно, залишки сходяться, усі в нулі."""
     balances = _nets(nets)
     st = _compute_settlement(balances, bank, 7)
+    assert st.finance_version == 7
 
     total_payouts = sum((p.amount for p in st.bank_payouts), Decimal("0"))
     total_transfers = sum((t.amount for t in st.transfers), Decimal("0"))

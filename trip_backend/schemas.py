@@ -231,8 +231,15 @@ class ContributionCreate(BaseModel):
     note: Optional[SafeText] = Field(default=None, max_length=200)
 
 class ContributionUpdate(BaseModel):
-    amount: Optional[Decimal] = Field(gt=0, max_digits=12, decimal_places=2)
+    amount: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     note: Optional[SafeText] = Field(default=None, max_length=200)
+
+    @field_validator("amount")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Сума внеску не може бути null")
+        return value
 
 class ContributionResponse(BaseModel):
     id: int
@@ -278,6 +285,13 @@ class ExpenseUpdate(BaseModel):
     shares: Optional[list[ExpenseShareRequest]] = Field(min_length=1, default=None)
     note: Optional[SafeText] = Field(default=None, max_length=200)
 
+    @field_validator("name", "amount", "paid_from_pool", "shares")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Поле не може бути null")
+        return value
+
     @model_validator(mode="after")
     def check_model(self):
         if self.shares is not None:
@@ -286,8 +300,6 @@ class ExpenseUpdate(BaseModel):
                 raise ValueError("Користувачі у частках мають бути унікальними")
             if self.amount is not None and sum((s.amount for s in self.shares), Decimal("0.00")) != self.amount:
                 raise ValueError("Сума часток має дорівнювати загальній сумі витрати")
-        if self.paid_from_pool is False and self.paid_by_user_id is None:
-            raise ValueError("Для особистої оплати потрібно вказати платника")
         return self
 
 class ExpenseResponse(BaseModel):

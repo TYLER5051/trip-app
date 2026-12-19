@@ -13,12 +13,14 @@ from database import engine
 from tests.budget.helpers import (
     add_contribution,
     add_expense,
+    budget_list,
     settlement,
     confirm,
     reverse_tx,
     delete_account,
+    transactions,
 )
-from tests.helpers import create_trip, make_two_user_trip, setup_full_trip
+from tests.helpers import create_trip, make_two_user_trip, setup_full_trip, trip_detail
 
 
 def test_delete_trip_without_other_history_ok(client, auth_headers):
@@ -52,24 +54,39 @@ def test_delete_trip_blocked_with_foreign_history_settled(client, auth_headers):
 
 
 def test_delete_trip_blocked_with_reversed_transactions(client, auth_headers):
-    org, user, trip, oid, uid = make_two_user_trip(client, auth_headers, "org_dt2", "user_dt2")
-    add_contribution(client, trip["id"], "100.00", org)
-    add_contribution(client, trip["id"], "100.00", user)
-    add_expense(client, trip["id"], org, "Обід", "100.00",
-                [{"user_id": oid, "amount": "50.00"}, {"user_id": uid, "amount": "50.00"}])
+    org, user, trip, _, uid = make_two_user_trip(client, auth_headers, "org_dt2", "user_dt2")
+    tid = trip["id"]
+    contribution = add_contribution(client, tid, "50.00", user)
 
-    st = settlement(client, trip["id"], org)
-    r = confirm(client, trip["id"], org, "bank_payout", None, uid, "50.00", st["finance_version"])
+    st = settlement(client, tid, org)
+    r = confirm(client, tid, org, "bank_payout", None, uid, "50.00", st["finance_version"])
     assert r.status_code == 200, r.text
-    v = settlement(client, trip["id"], org)["finance_version"]
-    rv = reverse_tx(client, trip["id"], org, r.json()["id"], v)
+    payout_id = r.json()["id"]
+    v = settlement(client, tid, org)["finance_version"]
+    rv = reverse_tx(client, tid, org, payout_id, v)
     assert rv.status_code == 200, rv.text
+    reversal_id = rv.json()["id"]
 
-    # навіть після reversal рядки транзакцій (bank_payout + reversal) лишаються
-    # фінансовою історією іншого учасника
-    assert delete_account(client, user).status_code == 200
-    r = client.delete(f"/trips/{trip['id']}", headers=org)
+    r = client.delete(f"/trips/{tid}/budget/contributions/{contribution['id']}", headers=user)
+    assert r.status_code == 200, r.text
+    r = client.delete(f"/trips/{tid}/leave", headers=user)
+    assert r.status_code == 200, r.text
+    assert budget_list(client, tid, org)["total"] == 0
+    before = trip_detail(client, tid, org)
+    assert before["participants"] == []
+    history = {tx["id"]: tx for tx in transactions(client, tid, org)}
+    assert set(history) == {payout_id, reversal_id}
+    assert history[payout_id]["type"] == "bank_payout"
+    assert history[payout_id]["to_user"]["id"] == uid
+    assert history[payout_id]["is_reversed"] is True
+    assert history[reversal_id]["type"] == "reversal"
+    assert history[reversal_id]["reversal_of_id"] == payout_id
+
+    r = client.delete(f"/trips/{tid}", headers=org)
     assert r.status_code == 409, r.text
+    assert "фінансовою історією інших учасників" in r.json()["detail"]
+    assert trip_detail(client, tid, org) == before
+    assert {tx["id"]: tx for tx in transactions(client, tid, org)} == history
 
 
 def test_delete_trip_blocked_with_active_participant(client, auth_headers):
