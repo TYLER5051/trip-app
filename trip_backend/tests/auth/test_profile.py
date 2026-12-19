@@ -11,8 +11,10 @@
 
 import jwt
 import pytest
+from sqlalchemy import event
 
 import auth
+from database import engine
 
 
 def _user_id(client, headers):
@@ -184,7 +186,7 @@ def test_me_patch_requires_auth(client):
     assert client.patch("/users/me", json={}).status_code == 401
 
 
-def _add_category_item(client, headers, trip_id, name, assign_headers=None):
+def _add_category_item(client, headers, trip_id, name, assign_headers=None, *, quantity=1):
     # Категорія «Спорядження» унікальна в межах поїздки (trip_id, name);
     # перевикористовуємо наявну, щоб можна було додати кілька речей в одну поїздку.
     cats = client.get(f"/trips/{trip_id}/categories/", headers=headers).json()
@@ -197,7 +199,7 @@ def _add_category_item(client, headers, trip_id, name, assign_headers=None):
         cat = r.json()
     item = client.post(
         "/items/",
-        json={"name": name, "trip_id": trip_id, "category_id": cat["id"]},
+        json={"name": name, "trip_id": trip_id, "category_id": cat["id"], "quantity": quantity},
         headers=headers,
     )
     assert item.status_code == 200, item.text
@@ -221,16 +223,19 @@ def test_me_packing_stats_aggregate(client, auth_headers):
     _add_category_item(client, org, owned["id"], "Палатка")
     _add_category_item(client, org, owned["id"], "Плитка", assign_headers=org)
 
-    # Гостьова поїздка: 1 річ, взята іншим учасником (helper).
-    _add_category_item(client, guest, guest_trip["id"], "Каремат", assign_headers=helper)
+    # Гостьова поїздка: одна спільна річ та одна, взята лише helper.
+    shared = _add_category_item(client, guest, guest_trip["id"], "Каремат", assign_headers=helper, quantity=3)
+    r = client.post(f"/items/{shared['id']}/assign", json={"quantity": 2}, headers=org)
+    assert r.status_code == 200, r.text
+    _add_category_item(client, guest, guest_trip["id"], "Рюкзак", assign_headers=helper)
 
     data = get_me(client, org)
     # total = всі речі в поїздках (власні + приєднані).
-    assert data["total_items_count"] == 3
+    assert data["total_items_count"] == 4
     # packed = речі з БУДЬ-ЯКИМ призначенням (навіть чужим).
-    assert data["packed_items_count"] == 2
+    assert data["packed_items_count"] == 3
     # призначені саме оргу — окрема метрика.
-    assert data["assigned_items_count"] == 1
+    assert data["assigned_items_count"] == 2
 
 
 def get_assigned_items(client, headers):
@@ -263,16 +268,41 @@ def test_assigned_items_aggregates_across_trips(client, auth_headers):
     _add_category_item(client, guest, guest_trip["id"], "Плитка", assign_headers=guest)
     _add_category_item(client, org, own["id"], "Спальник")
 
-    data = get_assigned_items(client, org)
-    assert data["total"] == 2
-    assert {i["id"] for i in data["items"]} == {own_item["id"], guest_item["id"]}
+    def measure(expected):
+        statements = []
 
-    by_id = {i["id"]: i for i in data["items"]}
-    assert by_id[own_item["id"]]["trip"] == {"id": own["id"], "title": "Власна поїздка"}
-    assert by_id[guest_item["id"]]["trip"]["id"] == guest_trip["id"]
-    assert by_id[own_item["id"]]["category"]["name"] == "Спорядження"
-    assert "org" in [a["user"]["username"] for a in by_id[own_item["id"]]["assignments"]]
-    assert by_id[own_item["id"]]["quantity"] == 1
+        def record_sql(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            data = get_assigned_items(client, org)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+
+        assert data["total"] == len(expected)
+        assert [item["id"] for item in data["items"]] == [item["id"] for item, _, _ in expected]
+        for actual, (item, trip, author) in zip(data["items"], expected):
+            assert actual["trip"] == {"id": trip["id"], "title": trip["title"]}
+            assert actual["name"] == item["name"]
+            assert actual["quantity"] == item["quantity"]
+            assert actual["category"] == item["category"]
+            assert actual["category"]["created_by"]["username"] == author
+            assert [(a["user"]["username"], a["quantity"]) for a in actual["assignments"]] == [("org", 1)]
+        return len(statements)
+
+    expected = [(own_item, own, "org"), (guest_item, guest_trip, "guest")]
+    small = measure(expected)
+    for index in range(3):
+        username = f"category_author_{index}"
+        author = auth_headers(username)
+        trip = create_trip(client, author, f"Поїздка {index}")
+        join_by_invite(client, author, org, trip["id"])
+        item = _add_category_item(client, author, trip["id"], f"Річ {index}", assign_headers=org)
+        expected.append((item, trip, username))
+
+    large = measure(expected)
+    assert 0 < small == large, f"GET /users/me/assigned-items SQL: 2 items = {small}; 5 items = {large}"
 
 
 def test_assigned_items_removed_after_unassign(client, auth_headers):

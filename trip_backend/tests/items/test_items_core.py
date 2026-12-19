@@ -224,9 +224,28 @@ def test_assign_quantity_distribution(client, auth_headers):
 def test_assign_quantity_exceeds_item_quantity(client, auth_headers):
     trip_id, cat1, cat2, org, u1, u2 = setup_trip(client, auth_headers)
     item = create_item(client, org, trip_id, cat1, "Палатка", quantity=2)
-    assert client.post(f"/items/{item['id']}/assign", json={"quantity": 3}, headers=u1).status_code == 400
+    url = f"/items/{item['id']}/assign"
+    assert client.post(url, json={"quantity": 3}, headers=u1).status_code == 400
     # нуль або негатив не проходить валідацію
-    assert client.post(f"/items/{item['id']}/assign", json={"quantity": 0}, headers=u1).status_code == 422
+    assert client.post(url, json={"quantity": 0}, headers=u1).status_code == 422
+
+    for body, expected_quantity in (({}, 1), ({"json": {"quantity": 2}}, 2), ({"json": {}}, 1)):
+        r = client.post(url, headers=u1, **body)
+        assert r.status_code == 200, r.text
+        assignments = r.json()["assignments"]
+        assert [(a["user"]["username"], a["quantity"]) for a in assignments] == [("p_one", expected_quantity)]
+
+    r = client.post(url, json={"quantity": 2, "unexpected": True}, headers=u1)
+    assert r.status_code == 422, r.text
+    assert any(
+        error["type"] == "extra_forbidden" and error["loc"] == ["body", "unexpected"]
+        for error in r.json()["detail"]
+    )
+
+    r = client.get(f"/trips/{trip_id}/items/", headers=org)
+    assert r.status_code == 200, r.text
+    stored = next(i for i in r.json()["items"] if i["id"] == item["id"])
+    assert stored["assignments"] == assignments
 
 
 def test_update_quantity_below_assigned_sum_rejected(client, auth_headers):
@@ -255,18 +274,39 @@ def test_trip_packed_stats_count_units(client, auth_headers):
     assert summary["packed_items"] == 3
 
 
-def test_assignee_filter_matches_quantity_takers(client, auth_headers):
+def test_items_pagination_with_assignee_search_and_category_filters(client, auth_headers):
     trip_id, cat1, cat2, org, u1, u2 = setup_trip(client, auth_headers)
-    item = create_item(client, org, trip_id, cat1, "Вода", quantity=3)
-    client.post(f"/items/{item['id']}/assign", json={"quantity": 2}, headers=u1)
+    ordinary = create_item(client, org, trip_id, cat1, "Вода резервна", quantity=3)
+    critical_first = create_item(client, org, trip_id, cat1, "Вода питна", quantity=3, is_critical=True)
+    critical_second = create_item(client, org, trip_id, cat1, "Вода основна", quantity=3, is_critical=True)
+    other_category = create_item(client, org, trip_id, cat2, "Вода у флязі", quantity=3)
+    other_name = create_item(client, org, trip_id, cat1, "Чай", quantity=3)
+    unassigned = create_item(client, org, trip_id, cat1, "Вода вільна")
+    for item in (ordinary, critical_first, critical_second, other_category, other_name):
+        r = client.post(f"/items/{item['id']}/assign", json={"quantity": 2}, headers=u1)
+        assert r.status_code == 200, r.text
 
+    url = f"/trips/{trip_id}/items/"
     u1_id = client.get("/users/me", headers=u1).json()["id"]
-    items = client.get(f"/trips/{trip_id}/items/?assignee_id={u1_id}", headers=org).json()["items"]
-    assert [i["id"] for i in items] == [item["id"]]
+
+    for filters, expected_ids in (
+        ({}, [item["id"] for item in (critical_first, critical_second, ordinary, other_category, other_name, unassigned)]),
+        (
+            {"assignee_id": u1_id, "q": "вода", "category_id": cat1},
+            [item["id"] for item in (critical_first, critical_second, ordinary)],
+        ),
+    ):
+        for offset in range(0, len(expected_ids) + 2, 2):
+            r = client.get(url, headers=org, params={**filters, "limit": 2, "offset": offset})
+            assert r.status_code == 200, r.text
+            data = r.json()
+            assert (data["total"], data["limit"], data["offset"]) == (len(expected_ids), 2, offset)
+            assert [item["id"] for item in data["items"]] == expected_ids[offset:offset + 2]
 
     u2_id = client.get("/users/me", headers=u2).json()["id"]
-    items = client.get(f"/trips/{trip_id}/items/?assignee_id={u2_id}", headers=org).json()["items"]
-    assert items == []
+    r = client.get(url, headers=org, params={"assignee_id": u2_id})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"items": [], "total": 0, "limit": 50, "offset": 0}
 
 
 def test_unassign_when_not_assigned_400(client, auth_headers):

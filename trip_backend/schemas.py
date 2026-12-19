@@ -84,7 +84,7 @@ class ItemUpdate(BaseModel):
     quantity: Optional[int] = Field(default=None, ge=1, le=1000)
     note: Optional[SafeText] = Field(default=None, max_length=200)
     is_critical: Optional[bool] = None
-    category_id: Optional[int] = Field(default=None, description="Нова категорія; null = не міняти")
+    category_id: Optional[int] = Field(default=None, description="Нова категорія; null = без категорії; відсутнє поле = не змінювати")
     model_config = ConfigDict(str_strip_whitespace=True)
 
 class ItemAssignmentResponse(BaseModel):
@@ -94,6 +94,7 @@ class ItemAssignmentResponse(BaseModel):
 
 class AssignItemRequest(BaseModel):
     quantity: int = Field(default=1, ge=1, le=1000)
+    model_config = ConfigDict(extra="forbid")
 
 class ItemResponse(ItemBase):
     id: int

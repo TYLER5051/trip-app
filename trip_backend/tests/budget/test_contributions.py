@@ -7,10 +7,12 @@
   - редагувати/видаляти внесок може лише його автор або організатор;
   - банк не повинен піти в мінус: зменшення/видалення внеску, що виснажує банк, заборонене.
 """
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import event
 
+import models
 from database import engine
 from tests.helpers import create_trip, join_trip, owner_id, trip_detail
 from tests.budget.helpers import (
@@ -191,19 +193,37 @@ def test_update_contribution_rejects_empty_patch_and_null_amount(client, auth_he
         assert finance_version(trip_id) == version
 
 
-def test_budget_list_pagination_newest_first(client, auth_headers):
+def test_budget_list_pagination_newest_first(client, auth_headers, db_session):
     org = auth_headers("org_c")
-    trip = create_trip(client, org)
-    add_contribution(client, trip["id"], "10.00", org)
-    add_contribution(client, trip["id"], "20.00", org)
+    trip_id = create_trip(client, org)["id"]
+    oid = owner_id(client, trip_id, org)
+    other_trip_id = create_trip(client, org, "Інша поїздка")["id"]
+    contributions = [add_contribution(client, trip_id, amount, org)["id"] for amount in ("10.00", "20.00", "30.00")]
+    add_contribution(client, other_trip_id, "40.00", org)
 
-    data = budget_list(client, trip["id"], org, limit=1, offset=0)
-    assert data["total"] == 2
-    assert len(data["contributions"]) == 1
-    assert data["contributions"][0]["amount"] == "20.00"  # найновіший першим
+    shares = [{"user_id": oid, "amount": "1.00"}]
+    first = add_expense(client, trip_id, org, "Перша витрата", "1.00", shares)["id"]
+    second = add_expense(client, trip_id, org, "Друга витрата", "1.00", shares)["id"]
+    add_expense(client, other_trip_id, org, "Чужа витрата", "1.00", shares)
 
-    data = budget_list(client, trip["id"], org, limit=1, offset=1)
-    assert data["contributions"][0]["amount"] == "10.00"
+    older = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    newer = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    for contribution_id, created_at in zip(contributions, (newer, newer, older)):
+        db_session.get(models.Contribution, contribution_id).created_at = created_at
+    db_session.get(models.Expense, first).created_at = newer
+    db_session.get(models.Expense, second).created_at = older
+    db_session.commit()
+
+    for offset, contribution_ids, expense_ids in (
+        (0, [contributions[1]], [first]),
+        (1, [contributions[0]], [second]),
+        (2, [contributions[2]], []),
+        (3, [], []),
+    ):
+        data = budget_list(client, trip_id, org, limit=1, offset=offset)
+        assert (data["total"], data["limit"], data["offset"]) == (5, 1, offset)
+        assert [record["id"] for record in data["contributions"]] == contribution_ids
+        assert [record["id"] for record in data["expenses"]] == expense_ids
 
 
 def test_budget_list_loads_inactive_contributors_without_n_plus_one(client, auth_headers):

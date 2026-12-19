@@ -53,7 +53,6 @@ def create_trip(
     db.add(db_trip)
     db.flush()
     log_activity(db, db_trip.id, current_user.id, "trip_created", {"title": db_trip.title})
-    db.commit()
 
     created = (
         db.query(models.Trip)
@@ -65,7 +64,11 @@ def create_trip(
         .first()
     )
     created.total_items, created.packed_items = _stats_for_trip(db, db_trip.id)
-    return created
+
+    response = schemas.TripDetailResponse.model_validate(created)
+    db.commit()
+
+    return response
 
 @router.get("/", response_model=schemas.TripListResponse)
 @limiter.limit("100/minute")
@@ -198,12 +201,14 @@ def create_category_for_trip(
     new_cat = models.Category(name=category.name, trip_id=trip_id, created_by_id=current_user.id)
     db.add(new_cat)
     try:
+        db.flush()
+        response = schemas.CategoryResponse.model_validate(new_cat)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Така категорія вже існує в цій поїздці")
-    db.refresh(new_cat)
-    return new_cat
+
+    return response
 
 @router.patch("/{trip_id}", response_model=schemas.TripDetailResponse)
 @limiter.limit("30/minute")
@@ -236,9 +241,13 @@ def update_trip(
     if "end_date" in trip_update.model_fields_set:
         trip.end_date = trip_update.end_date
 
-    db.commit()
+    db.flush()
+
     trip.total_items, trip.packed_items = _stats_for_trip(db, trip_id)
-    return trip
+    response = schemas.TripDetailResponse.model_validate(trip)
+
+    db.commit()
+    return response
 
 @router.post("/{trip_id}/copy-items", response_model=schemas.CopyItemResponse)
 @limiter.limit("30/minute")
@@ -397,12 +406,14 @@ def update_categories_for_trip(
 
     category.name = category_update.name
     try:
+        db.flush()
+        response = schemas.CategoryResponse.model_validate(category)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=400, detail="Така категорія вже існує в цій поїздці")
-    db.refresh(category)
-    return category
+
+    return response
 
 @router.patch("/{trip_id}/transfer-owner", response_model=schemas.TripDetailResponse)
 @limiter.limit("30/minute")
@@ -477,6 +488,8 @@ def transfer_owner(
         .filter(models.Trip.id == trip_id)
         .first()
         )
+    trip.total_items, trip.packed_items = _stats_for_trip(db, trip_id)
+
     response = schemas.TripDetailResponse.model_validate(trip)
     db.commit()
 
@@ -497,10 +510,13 @@ def archive_trip(
         raise HTTPException(status_code=403, detail="Тільки організатор може архівувати поїздку")
 
     trip.is_archived = True
-    db.commit()
-    trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
 
-    return trip
+    db.flush()
+    trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
+    response = schemas.TripDetailResponse.model_validate(trip)
+    db.commit()
+
+    return response
 
 @router.post("/{trip_id}/unarchive", response_model=schemas.TripDetailResponse)
 @limiter.limit("30/minute")
@@ -517,10 +533,13 @@ def unarchive_trip(
         raise HTTPException(status_code=403, detail="Тільки організатор може розархівувати поїздку")
 
     trip.is_archived = False
-    db.commit()
-    trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
 
-    return trip
+    db.flush()
+    trip.total_items, trip.packed_items = _stats_for_trip(db, trip.id)
+    response = schemas.TripDetailResponse.model_validate(trip)
+    db.commit()
+
+    return response
 
 @router.delete("/{trip_id}/categories/{category_id}")
 @limiter.limit("30/minute")

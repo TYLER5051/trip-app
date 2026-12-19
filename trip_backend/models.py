@@ -57,7 +57,7 @@ class Trip(Base):
 class Category(Base):
     __tablename__ = "categories"
     __table_args__ = (UniqueConstraint("trip_id", "name", name="uq_categories_trip_name"),)
-    
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, index=True)
     trip_id = Column(Integer, ForeignKey("trips.id", ondelete="CASCADE"), index=True)
@@ -76,14 +76,14 @@ class Item(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String, index=True) 
+    name = Column(String, index=True)
     quantity = Column(Integer, nullable=False, default=1)
     note = Column(String, nullable=True)
     is_critical = Column(Boolean, default=False)
 
     trip_id = Column(Integer, ForeignKey("trips.id", ondelete="CASCADE"), index=True)
     category_id = Column(Integer, ForeignKey("categories.id"), index=True)
-    
+
     created_by_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
 
     trip = relationship("Trip", back_populates="items")
@@ -108,7 +108,7 @@ class Activity(Base):
     details = Column(String, nullable=True)
     item_id  = Column(Integer, ForeignKey("items.id", ondelete="SET NULL"))
     category_id  = Column(Integer, ForeignKey("categories.id", ondelete="SET NULL"))
-    created_at = Column(DateTime(timezone=True), default=datetime.now(timezone.utc), index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
     trip = relationship("Trip")
     actor = relationship("User")
@@ -117,7 +117,7 @@ class Contribution(Base):
     __tablename__ = "contributions"
     __table_args__ = (
         CheckConstraint("amount > 0", name="ck_contributions_amount_positive"),
-        Index("ix_contributions_trip_created", "trip_id", "created_at")    
+        Index("ix_contributions_trip_created", "trip_id", "created_at")
     )
 
     id = Column(Integer, primary_key=True, index=True)

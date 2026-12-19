@@ -107,7 +107,7 @@ def get_assigned_items(
         db.query(models.Item)
         .options(
             selectinload(models.Item.trip),
-            selectinload(models.Item.category),
+            selectinload(models.Item.category).selectinload(models.Category.created_by),
             selectinload(models.Item.assignments).selectinload(models.ItemAssignment.user),
         )
         .join(models.item_assignments, models.Item.id == models.item_assignments.c.item_id)
