@@ -63,7 +63,7 @@ Tables are created automatically on first startup (`Base.metadata.create_all`).
 
 ### 2. Frontend
 
-Requires Node.js `^22.18.0 || >=24.12.0` and npm `>=9.0.0`. After cloning, use `npm ci` to install the versions in the lockfile.
+Requires Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` and npm `>=9.0.0`. After cloning, use `npm ci` to install the versions in the lockfile.
 
 ```bash
 cd trip_frontend
@@ -88,6 +88,8 @@ require `Authorization: Bearer <token>`.
 
 ## Testing
 
+### Backend
+
 ```bash
 cd trip_backend
 # .env must contain TEST_DATABASE_URL pointing to test_trip_db
@@ -97,6 +99,18 @@ python -m pytest tests -q
 - Tests run against a dedicated DB `test_trip_db` (never the dev DB `trip_db`).
 - `test_trip_db` is auto-created by `init.sql` on the first PostgreSQL init.
 - To reset the whole environment (drops all data, including dev DB): `docker compose down -v && docker compose up -d db`.
+
+### Frontend
+
+After `npm ci`, run the frontend tests once or in watch mode:
+
+```bash
+cd trip_frontend
+npm test                         # run once
+npm run test:watch               # rerun on changes
+```
+
+Component tests in `trip_frontend/tests/` use Vitest, Vue Test Utils, and jsdom. No backend or database is required.
 
 ## Security notes
 

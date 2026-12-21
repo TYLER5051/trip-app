@@ -39,6 +39,22 @@ npm run dev
 npm run build
 ```
 
+### Run Component Tests with Vitest
+
+From `trip_frontend`, after `npm ci`:
+
+```sh
+npm test
+```
+
+To rerun tests as files change:
+
+```sh
+npm run test:watch
+```
+
+Tests live in `tests/` and use Vue Test Utils with jsdom. Vitest reuses the Vue plugin and the `@` alias from the Vite configuration. Import test functions explicitly from `vitest`. No backend or database is required.
+
 ### Lint with Oxlint and ESLint
 
 - `npm run lint` applies automatic fixes and may modify files.

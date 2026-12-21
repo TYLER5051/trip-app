@@ -84,18 +84,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "^24.12.0"
+          node-version: "^24.15.0"
           cache: "npm"
           cache-dependency-path: trip_frontend/package-lock.json
 
-      - name: Check Node.js version
-        run: node --version
+      - name: Check Node.js and npm versions
+        run: node --version && npm --version
 
       - name: Install frontend dependencies
         run: npm ci
 
       - name: Lint frontend
         run: npm run lint:ci
+
+      - name: Run frontend tests
+        run: npm test
 
       - name: Build frontend
         run: npm run build
