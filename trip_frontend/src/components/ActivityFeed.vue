@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import api from '../services/api'
+import auth from '../stores/auth'
 import UserAvatar from './UserAvatar.vue'
 import { formatMoney } from '../utils/money'
 import { displayUser } from '../utils/userDisplay'
@@ -9,7 +10,8 @@ const props = defineProps({
   // Без tripId — стрічка профілю (/users/me/activities), з tripId — стрічка поїздки.
   tripId: { type: Number, required: false, default: null },
   // Батько збільшує це число після кожної мутації — стрічка оновлюється без F5.
-  refreshKey: { type: Number, required: false, default: 0 }
+  refreshKey: { type: Number, required: false, default: 0 },
+  captureTrip: { type: Function, default: null },
 })
 
 const PAGE_SIZE = 8
@@ -91,11 +93,13 @@ function actionText(act) {
   }
 }
 
-const endpoint = () =>
-  props.tripId ? `/trips/${props.tripId}/activities` : '/users/me/activities'
-
 const fetchFeed = async (reset = true) => {
+  const id = props.tripId
+  const refreshKey = props.refreshKey
+  const inTrip = props.captureTrip?.(id) ?? auth.captureSession().isCurrent
+  if (!inTrip()) return
   const current = ++seq
+  const isCurrent = () => current === seq && inTrip() && props.tripId === id && props.refreshKey === refreshKey
   if (reset) {
     offset.value = 0
     if (items.value.length === 0) isLoading.value = true
@@ -109,15 +113,16 @@ const fetchFeed = async (reset = true) => {
       limit: String(PAGE_SIZE),
       offset: String(reset ? 0 : offset.value)
     })
-    const data = await api.get(`${endpoint()}?${params.toString()}`)
-    if (current !== seq) return
+    const endpoint = id ? `/trips/${id}/activities` : '/users/me/activities'
+    const data = await api.get(`${endpoint}?${params.toString()}`)
+    if (!isCurrent()) return
     items.value = reset ? data.items : [...items.value, ...data.items]
     total.value = data.total
   } catch (error) {
-    if (current !== seq) return
+    if (!isCurrent()) return
     errorMessage.value = error.message
   } finally {
-    if (current === seq) {
+    if (isCurrent()) {
       isLoading.value = false
       isLoadingMore.value = false
     }
@@ -130,8 +135,15 @@ const loadMore = () => {
 }
 
 onMounted(() => fetchFeed())
+onBeforeUnmount(() => { seq += 1 })
 
-watch(() => props.refreshKey, () => fetchFeed())
+watch([() => props.tripId, () => props.refreshKey], ([id], [previousId]) => {
+  if (id !== previousId) {
+    items.value = []
+    total.value = 0
+  }
+  void fetchFeed()
+})
 </script>
 
 <template>

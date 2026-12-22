@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import { displayUsername } from '../utils/userDisplay'
@@ -8,7 +8,8 @@ const props = defineProps({
   trip: { type: Object, required: true },
   currentUserId: { type: Number, required: true },
   isParticipant: { type: Boolean, required: true },
-  isArchived: { type: Boolean, required: false, default: false }
+  isArchived: { type: Boolean, required: false, default: false },
+  captureTrip: { type: Function, required: true },
 })
 
 const emit = defineEmits(['leave', 'delete', 'rename', 'archive', 'unarchive', 'change-dates'])
@@ -47,27 +48,31 @@ const writeToClipboard = async (text) => {
 
 const inviteResponse = { validate: data => typeof data.invite_token === 'string' && !!data.invite_token }
 
-const copyInviteLink = async () => {
+let inviteSeq = 0
+onBeforeUnmount(() => { inviteSeq += 1 })
+
+const copyInvite = async (rotate = false) => {
+  const id = props.trip.id
+  const inTrip = props.captureTrip(id)
+  const seq = ++inviteSeq
+  const isCurrent = () => inTrip() && seq === inviteSeq && props.trip.id === id && isOwner.value && !props.isArchived
+  if (!isCurrent()) return
   try {
-    const { invite_token } = await api.get(`/trips/${props.trip.id}/invite`, inviteResponse)
+    const url = `/trips/${id}/invite`
+    const { invite_token } = rotate ? await api.post(url, undefined, inviteResponse) : await api.get(url, inviteResponse)
+    if (!isCurrent()) return
     const copied = await writeToClipboard(buildInviteUrl(invite_token))
+    if (!isCurrent()) return
     if (!copied) throw new Error('Копіювання заблоковано браузером')
-    toast.success('Інвайт-посилання скопійовано! Відправте його друзям.')
+    toast.success(rotate ? 'Нове інвайт-посилання створено та скопійовано. Старе більше не діє!'
+      : 'Інвайт-посилання скопійовано! Відправте його друзям.')
   } catch (error) {
-    toast.error(error.message || 'Не вдалося отримати інвайт-посилання')
+    if (isCurrent()) toast.error(error.message || (rotate ? 'Не вдалося змінити інвайт-посилання' : 'Не вдалося отримати інвайт-посилання'))
   }
 }
 
-const rotateInviteLink = async () => {
-  try {
-    const { invite_token } = await api.post(`/trips/${props.trip.id}/invite`, undefined, inviteResponse)
-    const copied = await writeToClipboard(buildInviteUrl(invite_token))
-    if (!copied) throw new Error('Копіювання заблоковано браузером')
-    toast.success('Нове інвайт-посилання створено та скопійовано. Старе більше не діє!')
-  } catch (error) {
-    toast.error(error.message || 'Не вдалося змінити інвайт-посилання')
-  }
-}
+const copyInviteLink = () => copyInvite()
+const rotateInviteLink = () => copyInvite(true)
 
 const formatDate = (d) => {
   if (!d) return null
