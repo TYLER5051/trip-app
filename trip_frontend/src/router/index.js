@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import auth from '../stores/auth'
 
 const routes = [
   {
@@ -9,6 +10,7 @@ const routes = [
   {
     path: '/login',
     name: 'Login',
+    meta: { public: true },
     component: () => import('../views/LoginView.vue')
   },
   {
@@ -34,9 +36,9 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  const isAuthenticated = !!localStorage.getItem('access_token')
+  const isAuthenticated = auth.isLoggedIn.value
 
-  if (!isAuthenticated && to.name !== 'Login') {
+  if (!isAuthenticated && !to.meta.public) {
     return { name: 'Login', query: { redirect: to.fullPath } }
   }
 

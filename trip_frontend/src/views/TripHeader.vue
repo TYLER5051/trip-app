@@ -45,9 +45,11 @@ const writeToClipboard = async (text) => {
   return successful
 }
 
+const inviteResponse = { validate: data => typeof data.invite_token === 'string' && !!data.invite_token }
+
 const copyInviteLink = async () => {
   try {
-    const { invite_token } = await api.get(`/trips/${props.trip.id}/invite`)
+    const { invite_token } = await api.get(`/trips/${props.trip.id}/invite`, inviteResponse)
     const copied = await writeToClipboard(buildInviteUrl(invite_token))
     if (!copied) throw new Error('Копіювання заблоковано браузером')
     toast.success('Інвайт-посилання скопійовано! Відправте його друзям.')
@@ -58,7 +60,7 @@ const copyInviteLink = async () => {
 
 const rotateInviteLink = async () => {
   try {
-    const { invite_token } = await api.post(`/trips/${props.trip.id}/invite`)
+    const { invite_token } = await api.post(`/trips/${props.trip.id}/invite`, undefined, inviteResponse)
     const copied = await writeToClipboard(buildInviteUrl(invite_token))
     if (!copied) throw new Error('Копіювання заблоковано браузером')
     toast.success('Нове інвайт-посилання створено та скопійовано. Старе більше не діє!')

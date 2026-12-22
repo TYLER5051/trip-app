@@ -1,13 +1,15 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import auth from '../stores/auth'
+import { useNavigation } from '../router/navigation'
 import { displayUsername } from '../utils/userDisplay'
 
 const route = useRoute()
 const router = useRouter()
+const { navigate } = useNavigation(router)
 
 // редірект має бути лише на внутрішній відносний шлях — інакше це
 // Open Redirect. Дозволяємо шляхи на кшталт /trips/5, але не //evil.com,
@@ -29,9 +31,10 @@ const loadTripPreview = async () => {
   if (!match) return
 
   try {
-    previewTrip.value = await api.get(`/trips/invite/${match[1]}/preview`)
-  } catch {
+    previewTrip.value = await api.get(`/trips/invite/${match[1]}/preview`, { public: true })
+  } catch (error) {
     previewTrip.value = null
+    if (error.status === 429) toast.error(error.message)
   }
 }
 
@@ -64,16 +67,23 @@ const validate = () => {
   return true
 }
 
+let submitOperation = 0
+onBeforeUnmount(() => { submitOperation++ })
+
 const submitForm = async () => {
   errorMessage.value = ''
   if (!validate()) return
+  const operation = ++submitOperation
+  const session = auth.captureSession()
+  const isCurrent = () => operation === submitOperation && session.isCurrent()
 
   isLoading.value = true
 
   try {
     if (isRegister.value) {
       // реєстрація
-      await api.post('/register', { username: username.value.trim(), password: password.value })
+      await api.post('/register', { username: username.value.trim(), password: password.value }, { public: true, allowEmpty: true })
+      if (!isCurrent()) return
 
       toast.success('Реєстрація успішна! Тепер увійдіть зі своїми даними.')
       isRegister.value = false
@@ -83,17 +93,18 @@ const submitForm = async () => {
     } else {
       // логін
       const data = await api.login(username.value.trim(), password.value)
+      if (!isCurrent()) return
 
       // username беремо з відповіді сервера, а не з поля вводу —
       // бекенд віддає канонічне ім'я (і він може його нормалізувати)
       auth.setSession(data.access_token, data.username)
 
-      router.push(redirectTo)
+      await navigate(redirectTo, { block: true })
     }
   } catch (error) {
-    errorMessage.value = error.message
+    if (isCurrent()) errorMessage.value = error.message
   } finally {
-    isLoading.value = false
+    if (operation === submitOperation) isLoading.value = false
   }
 }
 </script>

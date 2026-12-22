@@ -3,24 +3,36 @@ import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
+import auth from '../stores/auth'
+import { useNavigation } from '../router/navigation'
 
 const route = useRoute()
 const router = useRouter()
+const { navigate } = useNavigation(router)
 
 const errorMessage = ref('')
+const outcomeUnknown = ref(false)
 
 watch(() => route.params.token, async (token, _, onCleanup) => {
   if (!token) return
+  const sessionVersion = auth.sessionVersion.value
+  const isCurrent = () => active && sessionVersion === auth.sessionVersion.value
   let active = true
   onCleanup(() => { active = false })
   errorMessage.value = ''
+  outcomeUnknown.value = false
   try {
-    const data = await api.post(`/trips/invite/${token}`)
-    if (!active) return
+    const data = await api.post(`/trips/invite/${token}`, undefined, {
+      validate: data => Number.isSafeInteger(data.trip_id) && data.trip_id > 0 && typeof data.title === 'string',
+    })
+    if (!isCurrent()) return
     toast.success(`Ви приєдналися до поїздки «${data.title}»!`)
-    await router.replace({ name: 'TripDetail', params: { id: data.trip_id } })
+    await navigate({ name: 'TripDetail', params: { id: data.trip_id } })
   } catch (error) {
-    if (active) errorMessage.value = error.message
+    if (isCurrent()) {
+      outcomeUnknown.value = !!error.outcomeUnknown
+      errorMessage.value = error.message
+    }
   }
 }, { immediate: true })
 </script>
@@ -31,9 +43,9 @@ watch(() => route.params.token, async (token, _, onCleanup) => {
       Приєднуємось до поїздки...
     </div>
     <div v-else class="invite-error">
-      <h2>Не вдалося приєднатися</h2>
+      <h2>{{ outcomeUnknown ? 'Результат приєднання невідомий' : 'Не вдалося приєднатися' }}</h2>
       <p>{{ errorMessage }}</p>
-      <button @click="router.push('/')" class="back-btn">На головну</button>
+      <button @click="navigate({ name: 'Home' })" class="back-btn">На головну</button>
     </div>
   </div>
 </template>

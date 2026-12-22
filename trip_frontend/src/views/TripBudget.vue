@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
+import auth from '../stores/auth'
 import { formatMoney, toDecimalString } from '../utils/money'
 import { deletedAccountLabel, isDeletedUsername } from '../utils/userDisplay'
 import TripExpenseForm from './TripExpenseForm.vue'
@@ -65,7 +66,7 @@ const financeReadErrors = ref({})
 const updateError = computed(() => {
   const errors = { ...financeReadErrors.value }
   if (memberSyncError.value) errors[memberSyncError.value.source] ??= memberSyncError.value.message
-  return Object.values(errors).join(' ')
+  return [...new Set(Object.values(errors))].join(' ')
 })
 const historyUnavailable = ref(false)
 const financeUnavailable = ref(true)
@@ -76,6 +77,7 @@ const contributionNote = ref('')
 const budgetUrl = () => `/trips/${props.tripId}/budget`
 
 const pendingKey = `trip-finance:${props.tripId}:${props.currentUserId}`
+const sessionVersion = auth.sessionVersion.value
 const pending = ref(null)
 try {
   pending.value = JSON.parse(sessionStorage.getItem(pendingKey))
@@ -84,6 +86,7 @@ try {
 }
 
 function setPending(operation) {
+  if (sessionVersion !== auth.sessionVersion.value) return
   const previous = pending.value
   pending.value = operation
   try {
@@ -229,7 +232,8 @@ async function loadFinance({ records = false, notice = '' } = {}) {
     const results = await Promise.allSettled(reads.map(([, request]) => request))
     const errors = { ...financeReadErrors.value }
     reads.forEach(([key, , message], index) => {
-      if (results[index].status === 'rejected') errors[key] = message
+      const result = results[index]
+      if (result.status === 'rejected') errors[key] = result.reason.status === 429 ? result.reason.message : message
       else delete errors[key]
     })
     financeReadErrors.value = errors
@@ -317,7 +321,7 @@ const refresh = async () => {
 
 async function handleRecordError(error, closeForm = () => {}) {
   toast.error(error.message)
-  if (error.status === 409 || !error.status || error.status >= 500) {
+  if (error.outcomeUnknown || error.status === 409 || !error.status || error.status >= 500) {
     if (error.status !== 409) closeForm()
     const notice = error.status === 409
       ? 'Дані змінилися. Перевірте оновлені записи перед повторною дією.'
@@ -382,7 +386,7 @@ const deleteContribution = async (record) => {
   if (!confirm(`Видалити внесок ${formatMoney(record.amount)}? Банк зменшиться на цю суму.`)) return
   isDeleting.value = true
   try {
-    await api.delete(`${budgetUrl()}/contributions/${record.id}`)
+    await api.delete(`${budgetUrl()}/contributions/${record.id}`, undefined, { allowEmpty: true })
     toast.success('Внесок видалено.')
     await refresh()
   } catch (error) {
@@ -461,7 +465,7 @@ const deleteExpense = async (record) => {
   if (!confirm(`Видалити витрату «${record.name}» на ${formatMoney(record.amount)}?`)) return
   isDeleting.value = true
   try {
-    await api.delete(`${budgetUrl()}/expenses/${record.id}`)
+    await api.delete(`${budgetUrl()}/expenses/${record.id}`, undefined, { allowEmpty: true })
     toast.success('Витрату видалено.')
     await refresh()
   } catch (error) {
@@ -486,16 +490,23 @@ function newIdempotencyKey() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-async function sendFinanceOperation(operation) {
+async function sendFinanceOperation(operation, { retry = false } = {}) {
   const endpoint = operation.kind === 'settlement' ? '/settlements' : `/transactions/${operation.id}/reversal`
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 20000)
   let result
   try {
-    result = await api.post(`${budgetUrl()}${endpoint}`, operation.payload, { signal: controller.signal })
-    if (!result?.id) throw new Error('Сервер не повернув підтвердження операції.')
+    result = await api.post(`${budgetUrl()}${endpoint}`, operation.payload, {
+      signal: controller.signal,
+      validate: data => Number.isSafeInteger(data.id) && data.id > 0,
+    })
   } catch (error) {
-    if (!error.status || error.status >= 500 || error.status === 429) {
+    if (error.status === 429) {
+      if (!retry) setPending(null)
+      toast.error(retry ? `${error.message} Результат попередньої спроби досі невідомий.` : error.message)
+      return
+    }
+    if (error.outcomeUnknown || !error.status || error.status >= 500) {
       toast.error('Немає підтвердження результату. Повторіть той самий запит із бюджету.')
       return
     }
@@ -550,7 +561,7 @@ async function retryFinanceOperation() {
       await refreshFinance({ records: true })
       return
     }
-    await sendFinanceOperation(operation)
+    await sendFinanceOperation(operation, { retry: true })
   } catch (error) {
     toast.error(error.message)
     if (error.status === 403 || error.status === 404) emit('access-changed')

@@ -198,10 +198,7 @@ def change_profile(
         db.rollback()
         raise HTTPException(status_code=400, detail="Користувач із таким ім'ям вже існує")
 
-    access_token = auth.create_access_token(
-        data={"sub": str(user.id), "ver": user.token_version, "username": user.username}
-    )
-    return {"username": user.username, "avatar_color": user.avatar_color, "access_token": access_token, "token_type": "bearer"}
+    return {"username": user.username, "avatar_color": user.avatar_color}
 
 @router.patch("/me/password")
 @limiter.limit("10/minute")
@@ -221,7 +218,7 @@ def change_password(
     db.commit()
 
     access_token = auth.create_access_token(
-            data={"sub": str(current_user.id), "ver": current_user.token_version, "username": current_user.username}
+            data={"sub": str(current_user.id), "ver": current_user.token_version}
         )
     return {"username": current_user.username, "access_token": access_token, "token_type": "bearer"}
 

@@ -1,53 +1,110 @@
 import { ref, computed } from 'vue'
 
-// Легковаговий глобальний (синглтонний) реактивний стан автентифікації.
-// Ініціалізуємо з localStorage, а будь-які зміни сесії мають йти через
-// setSession/clearSession — тоді шапка, аватар і профіль оновлюються миттєво
-// без повного перезавантаження сторінки (location.reload()).
 const accessToken = ref('')
 const username = ref('')
+const sessionVersion = ref(0)
+const externalSessionVersion = ref(0)
+const revision = ref(0)
+const isLoggedIn = computed(() => !!accessToken.value)
+let canSyncStorage = true
+let sessionId = ''
 
-function syncFromStorage() {
-  accessToken.value = localStorage.getItem('access_token') || ''
-  if (accessToken.value) {
-    username.value = localStorage.getItem('username') || ''
-  } else {
-    localStorage.removeItem('username')
-    username.value = ''
+function withStorage(operation) {
+  try {
+    return operation(window.localStorage)
+  } catch {
+    canSyncStorage = false
   }
 }
 
-syncFromStorage()
+function clearSessionCache() {
+  try {
+    const storage = window.sessionStorage
+    for (let i = storage.length - 1; i >= 0; i--) {
+      const key = storage.key(i)
+      if (key?.startsWith('trip-finance:')) storage.removeItem(key)
+    }
+  } catch {
+    return
+  }
+}
+
+function updateSession(token, name, { changed = token !== accessToken.value, initial = false, external = false } = {}) {
+  if (changed || token !== accessToken.value) revision.value++
+  if (changed && !initial) {
+    clearSessionCache()
+    sessionVersion.value++
+    if (external) externalSessionVersion.value++
+  }
+  accessToken.value = token
+  username.value = token ? name : ''
+}
+
+function syncFromStorage(initial = false) {
+  if (!canSyncStorage) return
+  const session = withStorage(storage => {
+    const token = storage.getItem('access_token') || ''
+    return [token, token ? storage.getItem('username') || '' : '',
+      token ? storage.getItem('auth_session_id') || '' : '']
+  })
+  const [token, name, id] = session ?? ['', '', '']
+  if (initial && !token) clearSessionCache()
+  const changed = id && sessionId ? id !== sessionId : token !== accessToken.value
+  sessionId = id
+  updateSession(token, name, { initial, changed, external: !initial })
+}
 
 if (typeof window !== 'undefined') {
+  syncFromStorage(true)
   window.addEventListener('storage', (event) => {
+    if (!canSyncStorage) return
+    if (event.storageArea && !withStorage(storage => event.storageArea === storage)) return
     if (event.key === null || event.key === 'access_token' || event.key === 'username') {
       syncFromStorage()
     }
   })
 }
 
-const isLoggedIn = computed(() => !!accessToken.value)
-
-function setSession(token, name) {
-  if (token) localStorage.setItem('access_token', token)
-  localStorage.setItem('username', name)
-  accessToken.value = token || localStorage.getItem('access_token') || ''
+function setUsername(name) {
+  if (!isLoggedIn.value) return
   username.value = name
+  withStorage(storage => storage.setItem('username', name))
+}
+
+function setSession(token, name, { rotate = false } = {}) {
+  if (!token) return
+  if (!rotate) sessionId = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  updateSession(token, name, { changed: !rotate })
+  if (withStorage(storage => {
+    storage.setItem('auth_session_id', sessionId)
+    storage.setItem('username', name)
+    storage.setItem('access_token', token)
+    return true
+  })) canSyncStorage = true
 }
 
 function clearSession() {
-  localStorage.removeItem('access_token')
-  localStorage.removeItem('username')
-  accessToken.value = ''
-  username.value = ''
+  sessionId = ''
+  if (!accessToken.value) revision.value++
+  updateSession('', '')
+  withStorage(storage => storage.removeItem('access_token'))
+  withStorage(storage => storage.removeItem('username'))
+  withStorage(storage => storage.removeItem('auth_session_id'))
+}
+
+function captureSession() {
+  const version = revision.value
+  return { token: accessToken.value, isCurrent: () => revision.value === version }
 }
 
 export default {
   accessToken,
   username,
   isLoggedIn,
-  syncFromStorage,
+  sessionVersion,
+  externalSessionVersion,
   setSession,
+  setUsername,
   clearSession,
+  captureSession,
 }

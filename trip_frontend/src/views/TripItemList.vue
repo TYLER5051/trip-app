@@ -344,7 +344,7 @@ const onDropOnCategory = (categoryName) => {
                   type="checkbox"
                   checked
                   :disabled="hasPendingRequest"
-                  @change="handleToggle(item)"
+                  @click.prevent="handleToggle(item)"
                   title="Зняти свою позначку"
                 />
                 <!-- Вільне місце: чекбокс, щоб взяти річ -->
@@ -352,7 +352,7 @@ const onDropOnCategory = (categoryName) => {
                   v-else-if="!isArchived && !itemFull(item)"
                   type="checkbox"
                   :disabled="hasPendingRequest"
-                  @change="handleToggle(item)"
+                  @click.prevent="handleToggle(item)"
                   title="Взяти річ"
                 />
                 <!-- Степер своєї кількості (поруч із чекбоксом) -->

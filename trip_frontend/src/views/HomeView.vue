@@ -103,13 +103,14 @@ const createTrip = async () => {
       title: newTripTitle.value.trim(),
       start_date: newTripStart.value || null,
       end_date: newTripEnd.value || null
-    })
+    }, { allowEmpty: true })
     newTripTitle.value = ''
     newTripStart.value = ''
     newTripEnd.value = ''
     await fetchTrips()
   } catch (error) {
     createError.value = error.message
+    if (error.outcomeUnknown) await fetchTrips()
   } finally {
     isCreating.value = false
   }

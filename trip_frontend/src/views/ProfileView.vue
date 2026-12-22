@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import api from '../services/api'
+import api, { hasCurrentUserData, hasSessionData } from '../services/api'
 import auth from '../stores/auth'
+import { useNavigation } from '../router/navigation'
 import TripCard from '../components/TripCard.vue'
 import UserAvatar from '../components/UserAvatar.vue'
 import ActivityFeed from '../components/ActivityFeed.vue'
@@ -10,12 +11,23 @@ import { AVATAR_COLORS } from '../utils/avatar'
 import { formatMoney } from '../utils/money'
 
 const router = useRouter()
+const { navigate } = useNavigation(router)
+let active = true
+let profileRevision = 0
+onBeforeUnmount(() => { active = false })
+
+function captureOperation() {
+  const session = auth.captureSession()
+  return () => active && session.isCurrent()
+}
 
 // Той самий формат, що й на бекенді: латинські/кириличні літери, цифри, дефіс, підкреслення.
 const USERNAME_REGEX = /^[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_-]+$/
 
 const profile = ref(null)
 const profileError = ref('')
+const isLoadingProfile = ref(false)
+const activityRefreshKey = ref(0)
 
 const tabs = [
   { key: 'owned', label: 'Я організовую' },
@@ -24,6 +36,13 @@ const tabs = [
 const activeTab = ref('owned')
 
 const trips = ref([])
+const profileTrips = computed(() => {
+  if (profile.value?.id == null) return trips.value
+  const { id, username, avatar_color } = profile.value
+  return trips.value.map(trip => trip.owner?.id === id
+    ? { ...trip, owner: { ...trip.owner, username, avatar_color } }
+    : trip)
+})
 const total = ref(0)
 const isLoading = ref(true)
 const isLoadingMore = ref(false)
@@ -60,18 +79,32 @@ const avatarColorError = ref('')
 const avatarColorSuccess = ref('')
 const isSavingAvatarColor = ref(false)
 
+const profileUpdateResponse = {
+  validate: data => typeof data.username === 'string' && !!data.username &&
+    (data.avatar_color === null || typeof data.avatar_color === 'string'),
+}
+
+const applyProfileUpdate = ({ username, avatar_color }) => {
+  profileRevision++
+  profile.value = { ...profile.value, username, avatar_color }
+  auth.setUsername(username)
+  activityRefreshKey.value++
+}
+
 const changeAvatarColor = async (color) => {
   avatarColorError.value = ''
   avatarColorSuccess.value = ''
-  if (profile.value?.avatar_color === color) return
+  if (profile.value?.avatar_color === color || isSavingAvatarColor.value || isChangingUsername.value || isChangingPassword.value || isDeleting.value) return
 
+  const isCurrent = captureOperation()
   isSavingAvatarColor.value = true
   try {
-    await api.patch('/users/me', { avatar_color: color })
+    const data = await api.patch('/users/me', { avatar_color: color }, profileUpdateResponse)
+    if (!isCurrent()) return
+    applyProfileUpdate(data)
     avatarColorSuccess.value = 'Колір аватара збережено'
-    await fetchProfile()
   } catch (error) {
-    avatarColorError.value = error.message
+    if (isCurrent()) avatarColorError.value = error.message
   } finally {
     isSavingAvatarColor.value = false
   }
@@ -80,10 +113,20 @@ const changeAvatarColor = async (color) => {
 const hasMore = computed(() => trips.value.length < total.value)
 
 const fetchProfile = async () => {
+  if (isLoadingProfile.value) return
+  const isCurrent = captureOperation()
+  const revision = profileRevision
+  isLoadingProfile.value = true
   try {
-    profile.value = await api.get('/users/me')
+    const data = await api.get('/users/me', { validate: hasCurrentUserData })
+    if (isCurrent() && revision === profileRevision) {
+      profile.value = data
+      profileError.value = ''
+    }
   } catch (error) {
-    profileError.value = error.message
+    if (isCurrent() && revision === profileRevision) profileError.value = error.message
+  } finally {
+    isLoadingProfile.value = false
   }
 }
 
@@ -120,13 +163,15 @@ const fetchAssignedItems = async () => {
 
 // Чекбокс «зняти з себе»: DELETE без user_id знімає позначку саме з мене.
 const unassignItem = async (item) => {
+  const isCurrent = captureOperation()
   isUnassigningId.value = item.id
   try {
-    await api.delete(`/items/${item.id}/assign`)
+    await api.delete(`/items/${item.id}/assign`, undefined, { allowEmpty: true })
+    if (!isCurrent()) return
     assignedItems.value = assignedItems.value.filter(i => i.id !== item.id)
     await fetchProfile()
   } catch (error) {
-    assignedItemsError.value = error.message
+    if (isCurrent()) assignedItemsError.value = error.message
   } finally {
     isUnassigningId.value = null
   }
@@ -175,25 +220,25 @@ const loadMore = () => {
 }
 
 const changeUsername = async () => {
+  if (isChangingUsername.value || isSavingAvatarColor.value || isChangingPassword.value || isDeleting.value) return
   usernameError.value = ''
   usernamePasswordError.value = ''
   usernameSuccess.value = ''
 
+  const isCurrent = captureOperation()
   isChangingUsername.value = true
   try {
     const data = await api.patch('/users/me', {
       username: newUsername.value.trim(),
       current_password: currentUsernamePassword.value
-    })
-    // Бекенд видає новий токен після зміни username. Оновлюємо реактивний
-    // стан автентифікації (auth store) — хедер та аватар оновлюються миттєво
-    // без location.reload(). localStorage оновлюється всередині auth.setSession.
-    auth.setSession(data.access_token, data.username)
+    }, profileUpdateResponse)
+    if (!isCurrent()) return
+    applyProfileUpdate(data)
     usernameSuccess.value = 'Логін успішно змінено'
     newUsername.value = ''
     currentUsernamePassword.value = ''
-    await fetchProfile()
   } catch (error) {
+    if (!isCurrent()) return
     if (error.status === 400 && String(error.message).toLowerCase().includes('пароль')) {
       // «Введіть поточний пароль» або «Невірний поточний пароль» — під полем пароля.
       usernamePasswordError.value = error.message
@@ -208,6 +253,7 @@ const changeUsername = async () => {
 }
 
 const changePassword = async () => {
+  if (isChangingPassword.value || isChangingUsername.value || isSavingAvatarColor.value || isDeleting.value) return
   passwordError.value = ''
   passwordSuccess.value = ''
 
@@ -224,21 +270,23 @@ const changePassword = async () => {
     return
   }
 
+  const isCurrent = captureOperation()
   isChangingPassword.value = true
   try {
     const data = await api.patch('/users/me/password', {
       old_password: oldPassword.value,
       new_password: newPassword.value
-    })
+    }, { validate: hasSessionData })
     // Бекенд при зміні пароля інвалідує всі старі токени (token_version += 1)
     // і повертає новий access_token — зберігаємо його, щоб поточна сесія не вилетіла.
-    if (data.access_token) auth.setSession(data.access_token, data.username)
+    if (!isCurrent()) return
+    if (data.access_token) auth.setSession(data.access_token, data.username, { rotate: true })
     passwordSuccess.value = 'Пароль успішно змінено'
     oldPassword.value = ''
     newPassword.value = ''
     confirmPassword.value = ''
   } catch (error) {
-    passwordError.value = error.message
+    if (isCurrent()) passwordError.value = error.message
   } finally {
     isChangingPassword.value = false
   }
@@ -259,11 +307,13 @@ const loadAccountStatus = async () => {
   accountStatusError.value = ''
   deletePassword.value = ''
   deleteError.value = ''
+  const isCurrent = captureOperation()
   isLoadingAccountStatus.value = true
   try {
-    accountStatus.value = await api.get('/users/me/account-status')
+    const data = await api.get('/users/me/account-status')
+    if (isCurrent()) accountStatus.value = data
   } catch (error) {
-    accountStatusError.value = error.message
+    if (isCurrent()) accountStatusError.value = error.message
   } finally {
     isLoadingAccountStatus.value = false
   }
@@ -279,15 +329,19 @@ const closeAccountStatus = () => {
 
 const deleteAccount = async () => {
   if (!accountStatus.value?.can_delete || !deletePassword.value || isDeleting.value || isLoadingAccountStatus.value) return
+  if (isChangingPassword.value || isChangingUsername.value || isSavingAvatarColor.value) return
+  const isCurrent = captureOperation()
   deleteError.value = ''
   isDeleting.value = true
   let conflictMessage = ''
   try {
-    await api.delete('/users/me', { current_password: deletePassword.value })
+    await api.delete('/users/me', { current_password: deletePassword.value }, { allowEmpty: true })
+    if (!isCurrent()) return
     deletePassword.value = ''
     auth.clearSession()
-    await router.replace({ name: 'Login' })
+    await navigate({ name: 'Login' }, { block: true })
   } catch (error) {
+    if (!isCurrent()) return
     if (error.status === 409) {
       conflictMessage = error.message
     } else {
@@ -298,7 +352,7 @@ const deleteAccount = async () => {
   }
   if (conflictMessage) {
     await loadAccountStatus()
-    deleteError.value = conflictMessage
+    if (isCurrent()) deleteError.value = conflictMessage
   }
 }
 
@@ -311,7 +365,13 @@ onMounted(() => {
 
 <template>
   <div class="profile-container">
-    <div v-if="profileError" class="error">{{ profileError }}</div>
+    <div v-if="isLoadingProfile && !profileError && !profile" class="loading" role="status">Завантаження профілю...</div>
+    <div v-else-if="profileError || !profile" class="error">
+      <p role="alert">Не вдалося завантажити профіль. {{ profileError }}</p>
+      <button type="button" class="password-btn" :disabled="isLoadingProfile" @click="fetchProfile">
+        {{ isLoadingProfile ? 'Завантаження профілю...' : 'Спробувати ще раз' }}
+      </button>
+    </div>
 
     <template v-else>
       <div class="profile-header">
@@ -358,7 +418,7 @@ onMounted(() => {
 
       <div class="password-card">
         <h3>🕓 Останні дії</h3>
-        <ActivityFeed />
+        <ActivityFeed :refresh-key="activityRefreshKey" />
       </div>
 
       <div class="assigned-card">
@@ -574,7 +634,7 @@ onMounted(() => {
 
           <template v-else>
             <div class="trip-grid">
-              <TripCard v-for="trip in trips" :key="trip.id" :trip="trip" />
+              <TripCard v-for="trip in profileTrips" :key="trip.id" :trip="trip" />
             </div>
 
             <button

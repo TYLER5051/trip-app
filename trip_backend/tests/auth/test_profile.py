@@ -9,16 +9,10 @@
 """
 
 
-import jwt
 import pytest
 from sqlalchemy import event
 
-import auth
 from database import engine
-
-
-def _user_id(client, headers):
-    return client.get("/users/me", headers=headers).json()["id"]
 
 
 def create_trip(client, headers, title="Похід"):
@@ -119,17 +113,19 @@ def test_me_change_password(client, auth_headers):
         json={"old_password": old_password, "new_password": new_password},
         headers=headers,
     )
-    assert r.status_code == 200
-    new_token = r.json()["access_token"]
-    assert new_token  # бекенд повертає свіжий токен (token_version інкрементовано)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["username"] == "traveller"
+    assert data["token_type"] == "bearer"
+    new_token = data["access_token"]
+    fresh_headers = {"Authorization": f"Bearer {new_token}"}
+    assert new_token and fresh_headers != headers
 
     # Інвалідація всіх старих сесій: старий токен більше не дійсний.
-    old_headers = {"Authorization": headers["Authorization"]}
-    assert client.get("/users/me", headers=old_headers).status_code == 401
+    assert client.get("/users/me", headers=headers).status_code == 401
 
     # Новий токен із відповіді на зміну пароля — дійсний.
-    fresh_headers = {"Authorization": f"Bearer {new_token}"}
-    assert client.get("/users/me", headers=fresh_headers).status_code == 200
+    assert get_me(client, fresh_headers)["username"] == "traveller"
 
     # Старий пароль більше не працює, новий — працює.
     assert client.post(
@@ -329,26 +325,16 @@ def test_me_packing_stats_excludes_foreign_trips(client, auth_headers):
     assert data["assigned_items_count"] == 0
 
 
-def test_me_change_username_issues_new_token(client, auth_headers):
+def test_me_change_username_preserves_session_without_issuing_token(client, auth_headers):
     headers = auth_headers("old_username")
+    user_id = get_me(client, headers)["id"]
     r = _patch_me(client, headers, username="new_username", current_password="password123")
     assert r.status_code == 200, r.text
-    data = r.json()
-    assert data["username"] == "new_username"
-    assert "access_token" in data
+    assert r.json() == {"username": "new_username", "avatar_color": None}
 
-    # Новий токен коректний і містить оновлений username та збережений token_version.
-    payload = jwt.decode(data["access_token"], auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
-    assert payload["sub"] == str(_user_id(client, headers))
-    assert payload["ver"] == 1
-    assert payload["username"] == "new_username"
-
-    # Новий токен працює. Старий також лишається валідним:
-    # sub=user.id не змінився, ver не інкрементувався — тому користувача
-    # зміна username НЕ «розлогінює» (це бажана поведінка).
-    new_headers = {"Authorization": f"Bearer {data['access_token']}"}
-    assert client.get("/users/me", headers=new_headers).status_code == 200
-    assert client.get("/users/me", headers=headers).status_code == 200
+    me = get_me(client, headers)
+    assert me["id"] == user_id
+    assert me["username"] == "new_username"
 
     # Старий логін не працює, новий — працює.
     assert client.post(
@@ -419,6 +405,7 @@ def test_me_update_avatar_color(client, auth_headers):
     headers = auth_headers("traveller")
     r = _patch_me(client, headers, avatar_color=" #42b883 ")
     assert r.status_code == 200, r.text
+    assert r.json() == {"username": "traveller", "avatar_color": "#42b883"}
 
     me = get_me(client, headers)
     assert me["avatar_color"] == "#42b883"

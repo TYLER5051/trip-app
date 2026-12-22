@@ -1,30 +1,51 @@
 <script setup>
 import { watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { toast } from 'vue3-toastify'
 import auth from './stores/auth'
 import api from './services/api'
+import { useNavigation } from './router/navigation'
 
 const router = useRouter()
 const route = useRoute()
 
-// Хедер читає реактивний стан з auth store. Слідкуємо за зміною URL і
-// синхронізуємо його з localStorage (на випадок змін поза стори).
-watch(() => route.path, () => {
-  auth.syncFromStorage()
-}, { immediate: true })
+const { isLoggedIn, username, sessionVersion, externalSessionVersion } = auth
+const { navigate, retry, failure, blocked } = useNavigation(router)
 
+watch(externalSessionVersion, () => {
+  let target
+  if (!isLoggedIn.value && !route.meta.public) target = { name: 'Login' }
+  if (isLoggedIn.value && route.name === 'Login') {
+    const redirect = route.query.redirect
+    const invite = typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')
+      ? router.resolve(redirect)
+      : null
+    target = invite?.name === 'InviteJoin'
+      ? { name: 'InviteJoin', params: { token: invite.params.token } }
+      : { name: 'Home' }
+  } else if (isLoggedIn.value && !route.meta.public && route.name !== 'Home') {
+    target = { name: 'Home' }
+  }
+  if (target) void navigate(target, { block: true })
+})
+
+let logoutOperation = 0
 const handleLogout = async () => {
+  const operation = ++logoutOperation
+  const session = auth.captureSession()
   // Спочатку серверний логаут: інкрементуємо token_version, щоб JWT
   // перестав працювати навіть якщо його скопіювали (навіть після «Вийти»).
-  // finally — локальне очищення і редірект мають спрацювати завжди,
-  // навіть якщо токен уже протух (401) або сервер недоступний.
   try {
-    await api.post('/logout')
-  } catch {
-    // ігноруємо: сесію чистимо локально в будь-якому разі
-  } finally {
+    await api.post('/logout', undefined, { allowEmpty: true })
+  } catch (error) {
+    if (error.status === 429) {
+      if (operation === logoutOperation && session.isCurrent()) toast.error(error.message)
+      return
+    }
+  }
+  if (operation === logoutOperation && session.isCurrent()) {
     auth.clearSession()
-    router.push('/login')
+    await navigate({ name: 'Login' }, { block: true })
   }
 }
 </script>
@@ -33,23 +54,27 @@ const handleLogout = async () => {
   <div id="app">
     <nav class="navbar">
       <div class="nav-left">
-        <router-link v-if="auth.isLoggedIn" to="/" class="nav-link">
+        <router-link v-if="isLoggedIn" to="/" class="nav-link">
           Поїздки
         </router-link>
       </div>
-      
+
       <div class="nav-right">
-        <router-link v-if="!auth.isLoggedIn" to="/login" class="nav-link">Увійти</router-link>
-        
+        <router-link v-if="!isLoggedIn" to="/login" class="nav-link">Увійти</router-link>
+
         <template v-else>
-          <router-link to="/profile" class="nav-link user-link">👤 {{ auth.username }}</router-link>
+          <router-link to="/profile" class="nav-link user-link">👤 {{ username }}</router-link>
           <button @click="handleLogout" class="logout-btn">Вийти</button>
         </template>
       </div>
     </nav>
 
     <main class="content">
-      <router-view />
+      <div v-if="failure" role="alert">
+        Не вдалося відкрити сторінку.
+        <button type="button" @click="retry">Спробувати ще раз</button>
+      </div>
+      <router-view v-if="!blocked && (isLoggedIn || route.meta.public)" :key="sessionVersion" />
     </main>
   </div>
 </template>

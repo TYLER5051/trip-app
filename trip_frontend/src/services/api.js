@@ -1,7 +1,15 @@
 import auth from '../stores/auth'
 import router from '../router'
+import { useNavigation } from '../router/navigation'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+function buildApiUrl(endpoint) {
+  const url = new URL(import.meta.env.VITE_API_URL || 'http://localhost:8000', window.location.origin)
+  const [path, query = ''] = endpoint.split('#', 1)[0].split(/\?(.*)/s)
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
+  url.search = [url.search.slice(1), query].filter(Boolean).join('&')
+  url.hash = ''
+  return url.href
+}
 
 // Коли бекенд відповідає 401 — токен протух або невалідний.
 // Чистимо сесію (localStorage + реактивний стан) і повертаємо користувача на логін,
@@ -13,7 +21,7 @@ function handleUnauthorized() {
 
   // fullPath вже містить query, якщо вони були — не втрачаємо контекст
   const redirect = router.currentRoute.value.fullPath
-  router.replace({ name: 'Login', query: { redirect } })
+  void useNavigation(router).navigate({ name: 'Login', query: { redirect } }, { block: true })
 }
 
 const FIELD_LABELS = {
@@ -39,7 +47,7 @@ function fieldLabel(loc) {
 }
 
 function cleanMsg(msg) {
-  if (!msg) return ''
+  if (typeof msg !== 'string') return ''
   return msg.replace(/^Value error,\s*/i, '').replace(/^Assertion failed,\s*/i, '')
 }
 
@@ -80,10 +88,37 @@ function formatApiError(status, data) {
     if (status === 422) {
       return detail.slice(0, 2).map(validationMessage).join(', ')
     }
-    return detail.map(e => (e && e.msg) || '').filter(Boolean).join(', ')
+    return detail.map(e => cleanMsg(e?.msg)).filter(Boolean).join(', ') || 'Щось пішло не так'
   }
 
   return 'Щось пішло не так'
+}
+
+function responseError(res, message, kind = 'http', outcomeUnknown = false) {
+  const error = Object.assign(new Error(message), { status: res.status, kind, outcomeUnknown })
+  const requestId = res.headers.get('X-Request-Id')
+  if (requestId && /^[\w.-]{1,128}$/.test(requestId)) error.requestId = requestId
+  const retryAfter = res.headers.get('Retry-After')
+  if (retryAfter && (/^\d{1,10}$/.test(retryAfter) ||
+    (retryAfter.length === 29 && new Date(retryAfter).toUTCString() === retryAfter))) error.retryAfter = retryAfter
+  return error
+}
+
+const NETWORK_MESSAGE = "Не вдалося з'єднатися із сервером. Перевірте підключення та спробуйте ще раз."
+
+function isAbort(error, signal) {
+  return error?.name === 'AbortError' || (signal?.aborted && error === signal.reason)
+}
+
+function parseJson(body) {
+  if (!body.trim()) return { kind: 'empty-body' }
+  try {
+    const data = JSON.parse(body)
+    if (data && typeof data === 'object') return { data }
+    return { kind: 'invalid-data' }
+  } catch {
+    return { kind: 'invalid-json' }
+  }
 }
 
 // Універсальна обгортка над fetch. Всі запити застосунку йдуть через неї:
@@ -92,58 +127,79 @@ function formatApiError(status, data) {
 //  - на 401 автоматично розлогінює і перекидає на /login (окрім "public" ендпоінтів,
 //    де 401 означає просто невірні дані, напр. на /login);
 //  - помилки бекенду перетворює в зручний Error з текстом з detail.
-async function request(endpoint, { method = 'GET', body, headers = {}, form = false, public: isPublic = false, signal } = {}) {
-  const token = localStorage.getItem('access_token')
+async function request(endpoint, {
+  method = 'GET', body, headers = {}, form = false, public: isPublic = false, signal, allowEmpty = false, validate,
+} = {}) {
+  const session = auth.captureSession()
+  const token = isPublic ? '' : session.token
 
   const finalHeaders = { ...headers }
   if (!form) finalHeaders['Content-Type'] = 'application/json'
   if (token) finalHeaders['Authorization'] = `Bearer ${token}`
 
   const options = { method, headers: finalHeaders, signal }
+  if (token) options.cache = 'no-store'
   if (body !== undefined) {
     options.body = form ? body : JSON.stringify(body)
   }
 
-  const res = await fetch(`${API_URL}${endpoint}`, options)
-
-  if (res.status === 401) {
-    const data = await res.json().catch(() => null)
-
-    if (isPublic) {
-      // Публічний ендпоінт (логін) — 401 означає «невірний логін або пароль»,
-      // а не протухлу сесію. Чистимо старий токен, але НЕ редиректимо.
-      auth.clearSession()
-      throw new Error(data?.detail || 'Невірний логін або пароль')
-    }
-
-    handleUnauthorized()
-    throw new Error('Сесія закінчилась. Будь ласка, увійдіть знову.')
+  const url = buildApiUrl(endpoint)
+  const outcomeUnknown = method !== 'GET'
+  let res
+  try {
+    res = await fetch(url, options)
+  } catch (error) {
+    if (isAbort(error, signal)) throw error
+    throw Object.assign(new Error(NETWORK_MESSAGE), { kind: 'network', outcomeUnknown })
   }
 
-  if (res.status === 204) return null
+  if (res.status === 429) {
+    throw responseError(res, 'Забагато запитів. Зачекайте трохи й спробуйте ще раз.')
+  }
 
-  const data = await res.json().catch(() => null)
+  let responseBody = ''
+  try {
+    responseBody = await res.text()
+  } catch (error) {
+    if (isAbort(error, signal)) throw error
+    if (res.ok) throw responseError(res, NETWORK_MESSAGE, 'network', outcomeUnknown)
+  }
+  const { data, kind } = parseJson(responseBody)
+  if (res.status === 401 && !isPublic) {
+    if (token && session.isCurrent()) handleUnauthorized()
+    throw responseError(res, 'Сесія закінчилась. Будь ласка, увійдіть знову.')
+  }
 
-  if (!res.ok) {
-    const error = new Error(formatApiError(res.status, data))
-    error.status = res.status
-    throw error
+  if (!res.ok) throw responseError(res, formatApiError(res.status, data))
+  if (kind === 'empty-body' && allowEmpty) return null
+  if (kind || (validate && !validate(data))) {
+    const message = outcomeUnknown
+      ? 'Сервер не підтвердив результат операції. Перевірте, чи застосовано зміни, перш ніж повторювати дію.'
+      : 'Сервер повернув порожню або некоректну відповідь. Спробуйте оновити дані.'
+    throw responseError(res, message, kind || 'invalid-data', outcomeUnknown)
   }
 
   return data
 }
 
+export const hasSessionData = data => typeof data.access_token === 'string' && !!data.access_token.trim() &&
+  typeof data.username === 'string' && !!data.username.trim()
+
+export const hasCurrentUserData = data => Number.isSafeInteger(data.id) && data.id > 0 &&
+  typeof data.username === 'string' && !!data.username.trim()
+
 export default {
-  get: (endpoint) => request(endpoint),
-  post: (endpoint, body, { signal } = {}) => request(endpoint, { method: 'POST', body, signal }),
-  patch: (endpoint, body) => request(endpoint, { method: 'PATCH', body }),
-  delete: (endpoint, body) => request(endpoint, { method: 'DELETE', body }),
+  get: (endpoint, options) => request(endpoint, options),
+  post: (endpoint, body, options) => request(endpoint, { ...options, method: 'POST', body }),
+  patch: (endpoint, body, options) => request(endpoint, { ...options, method: 'PATCH', body }),
+  delete: (endpoint, body, options) => request(endpoint, { ...options, method: 'DELETE', body }),
   // /login приймає дані у форматі x-www-form-urlencoded (OAuth2), тому form: true.
   // public: true — щоб 401 тут означав «невірний пароль», а не «вийди з сесії».
   login: (username, password) => request('/login', {
     method: 'POST',
     form: true,
     public: true,
+    validate: hasSessionData,
     body: new URLSearchParams({ username, password })
   })
 }

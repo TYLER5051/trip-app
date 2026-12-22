@@ -1,8 +1,10 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import { ref, onMounted, onBeforeUnmount, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue3-toastify'
-import api from '../services/api'
+import api, { hasCurrentUserData } from '../services/api'
+import auth from '../stores/auth'
+import { useNavigation } from '../router/navigation'
 import { formatMoney } from '../utils/money'
 import { displayUser, displayUsername, isDeletedUsername } from '../utils/userDisplay'
 import TripHeader from './TripHeader.vue'
@@ -15,6 +17,7 @@ import TripBudget from './TripBudget.vue'
 
 const route = useRoute()
 const router = useRouter()
+const { navigate } = useNavigation(router)
 const tripId = computed(() => route.params.id)
 const historyVersion = ref(0)
 const membershipVersion = ref(0)
@@ -22,11 +25,11 @@ const tabs = ['items', 'history', 'budget']
 const activeTab = computed(() => tabs.includes(route.query.tab) ? route.query.tab : 'items')
 watch(() => route.query.tab, tab => {
   if (route.name === 'TripDetail' && tab !== undefined && !tabs.includes(tab)) {
-    void router.replace({ query: { ...route.query, tab: 'items' }, hash: route.hash })
+    void navigate({ query: { ...route.query, tab: 'items' }, hash: route.hash })
   }
 }, { immediate: true })
 const selectTab = tab => {
-  if (tab !== activeTab.value) void router.push({ query: { ...route.query, tab }, hash: route.hash })
+  if (tab !== activeTab.value) void navigate({ query: { ...route.query, tab }, hash: route.hash }, { method: 'push' })
 }
 
 const trip = ref(null)
@@ -43,6 +46,7 @@ const tripSeq = ref(0)
 // Поточного користувача беремо з /users/me як числовий id — усі перевірки прав
 // робимо за id (не за username), щоб зміна логіна не ламала кнопки.
 const currentUserId = ref(null)
+const currentUserError = ref('')
 const pendingItemId = ref(null)
 const isAddingItem = ref(false)
 const isCreatingCategory = ref(false)
@@ -73,7 +77,11 @@ onUnmounted(() => {
 // Бекенд віддає максимум 100 речей за запит. Куди більше 1 сторінки — решту
 // качаємо паралельно (Promise.all), щоб не тягнути сторінки послідовно.
 const fetchItems = async () => {
+  if (currentUserId.value === null) return
   const seq = ++itemsSeq
+  const tripLoad = tripSeq.value
+  const session = auth.captureSession()
+  const isCurrent = () => seq === itemsSeq && tripLoad === tripSeq.value && session.isCurrent()
   const params = new URLSearchParams()
   params.set('limit', '100')
   if (itemQ.value) params.set('q', itemQ.value)
@@ -86,7 +94,7 @@ const fetchItems = async () => {
 
   try {
     const first = await api.get(pageUrl(0))
-    if (seq !== itemsSeq) return
+    if (!isCurrent()) return
 
     const total = first.total ?? first.items.length
     const pagesNeeded = Math.max(1, Math.ceil(total / 100))
@@ -99,11 +107,11 @@ const fetchItems = async () => {
     const rest = await Promise.all(
       Array.from({ length: pagesNeeded - 1 }, (_, i) => api.get(pageUrl((i + 1) * 100)))
     )
-    if (seq !== itemsSeq) return
+    if (!isCurrent()) return
 
     items.value = [].concat(first.items, ...rest.map(r => r.items))
   } catch (error) {
-    if (seq !== itemsSeq) return
+    if (!isCurrent()) return
     if (error.status === 403 || error.status === 404) {
       accessError.value = true
     } else if (items.value.length > 0) {
@@ -131,26 +139,26 @@ const readTrip = () => {
 const fetchTripData = async () => {
   const seq = tripSeq.value
   const version = tripReadVersion
+  const session = auth.captureSession()
+  const isCurrent = () => seq === tripSeq.value && version === tripReadVersion && session.isCurrent()
   try {
     const [tripData, catsData] = await Promise.all([
       readTrip(),
       api.get(`/trips/${tripId.value}/categories/`)
     ])
-    if (seq !== tripSeq.value || version !== tripReadVersion || !tripData) return
+    if (!isCurrent() || !tripData) return
     trip.value = tripData
     categories.value = catsData
     await fetchItems()
-    if (seq !== tripSeq.value) return
+    if (!isCurrent()) return
     historyVersion.value += 1
   } catch (error) {
-    if (seq !== tripSeq.value || version !== tripReadVersion) return
+    if (!isCurrent()) return
     if (error.status === 403 || error.status === 404) {
       accessError.value = true
     } else {
       errorMessage.value = error.message
     }
-  } finally {
-    if (seq === tripSeq.value) isLoading.value = false
   }
 }
 
@@ -162,11 +170,15 @@ const applyItemUpdate = (updated) => {
   else items.value.push(updated)
 }
 
+const itemResponse = { validate: data => Number.isSafeInteger(data.id) && Array.isArray(data.assignments) }
+const tripResponse = { validate: data => Number.isSafeInteger(data.id) && Array.isArray(data.participants) }
+
 // Оновлюємо лише статистику поїздки (список речей уже актуальний)
 const refreshTripStats = async () => {
   try {
     trip.value = await api.get(`/trips/${tripId.value}`)
-  } catch {
+  } catch (error) {
+    if (error.status === 429) toast.error(error.message)
     // статистика не критична — лишаємо попередню
   }
   historyVersion.value += 1
@@ -267,7 +279,9 @@ const openCopyModal = async () => {
 const handleCopyItems = async (sourceTripId) => {
   isCopyingTrip.value = true
   try {
-    const res = await api.post(`/trips/${tripId.value}/copy-items`, { source_trip_id: sourceTripId })
+    const res = await api.post(`/trips/${tripId.value}/copy-items`, { source_trip_id: sourceTripId }, {
+      validate: data => Number.isSafeInteger(data.copied_items) && Number.isSafeInteger(data.skipped_items) && typeof data.message === 'string',
+    })
     showCopyModal.value = false
     await fetchTripData()
     const extra = res.skipped_items
@@ -318,8 +332,9 @@ const askTripAction = async (kind, userId = currentUserId.value) => {
     const overview = await api.get(`/trips/${selected.tripId}/budget/overview`)
     const net = overview.participants.find(p => p.user.id === selected.userId)?.net
     if (net != null && Number.isFinite(Number(net))) selected.net = Number(net)
-  } catch {
+  } catch (error) {
     selected.net = null
+    if (error.status === 429 && tripAction.value === selected) toast.error(error.message)
   } finally {
     selected.loadingBalance = false
   }
@@ -364,18 +379,20 @@ const confirmTripAction = async () => {
   if (!action || action.loadingBalance || isManagingTrip.value || !canManageTrip(action.kind, action.userId)) return
   const url = `/trips/${action.tripId}`
   const seq = tripSeq.value
+  const sessionVersion = auth.sessionVersion.value
   isManagingTrip.value = true
   action.error = ''
   action.offerArchive = false
   try {
     let result
-    if (action.kind === 'transfer') result = await api.patch(`${url}/transfer-owner`, { new_owner_id: action.userId })
-    else if (action.kind === 'remove') result = await api.delete(`${url}/participants/${action.userId}`)
-    else result = await api.delete(action.kind === 'leave' ? `${url}/leave` : url)
-    if (seq !== tripSeq.value) return
-    toast.success(action.kind === 'transfer' ? `Права організатора передано: ${action.username}` : result.message)
+    if (action.kind === 'transfer') result = await api.patch(`${url}/transfer-owner`, { new_owner_id: action.userId }, tripResponse)
+    else if (action.kind === 'remove') result = await api.delete(`${url}/participants/${action.userId}`, undefined, { allowEmpty: true })
+    else result = await api.delete(action.kind === 'leave' ? `${url}/leave` : url, undefined, { allowEmpty: true })
+    if (seq !== tripSeq.value || sessionVersion !== auth.sessionVersion.value) return
+    toast.success(action.kind === 'transfer' ? `Права організатора передано: ${action.username}` : result?.message || 'Зміни збережено.')
     if (action.kind === 'leave' || action.kind === 'delete') {
-      await router.replace({ name: 'Home' })
+      tripAction.value = null
+      await navigate({ name: 'Home' }, { block: true })
     } else {
       if (action.kind === 'transfer') {
         trip.value = { ...trip.value, owner: result.owner, participants: result.participants, is_archived: result.is_archived }
@@ -387,7 +404,7 @@ const confirmTripAction = async () => {
     if (seq !== tripSeq.value) return
     action.error = error.message
     action.offerArchive = action.kind === 'delete' && error.status === 409 && error.message.endsWith('Архівуйте поїздку')
-    if ([400, 403, 404, 409].includes(error.status) || !error.status || error.status >= 500) {
+    if (error.outcomeUnknown || [400, 403, 404, 409].includes(error.status) || !error.status || error.status >= 500) {
       await syncTripMembership()
       if (accessError.value || errorMessage.value) toast.error(error.message)
       else if (!canManageTrip(action.kind, action.userId)) {
@@ -404,7 +421,7 @@ const confirmTripAction = async () => {
 const createCategory = async (categoryName) => {
   isCreatingCategory.value = true
   try {
-    await api.post(`/trips/${tripId.value}/categories/`, { name: categoryName })
+    await api.post(`/trips/${tripId.value}/categories/`, { name: categoryName }, { allowEmpty: true })
 
     await fetchTripData()
     toast.success("Категорію успішно створено.")
@@ -424,7 +441,7 @@ const renameCategory = async ({ id, name }) => {
   }
 
   try {
-    await api.patch(`/trips/${tripId.value}/categories/${id}`, { name: name.trim() })
+    await api.patch(`/trips/${tripId.value}/categories/${id}`, { name: name.trim() }, { allowEmpty: true })
 
     await fetchTripData()
     toast.success('Категорію перейменовано.')
@@ -467,10 +484,10 @@ const confirmDeleteCategory = async () => {
   try {
     const moveTo = deleteTargetCategoryId.value || null
     const query = moveTo ? `?move_to=${moveTo}` : ''
-    const res = await api.delete(`/trips/${tripId.value}/categories/${category.id}${query}`)
+    const res = await api.delete(`/trips/${tripId.value}/categories/${category.id}${query}`, undefined, { allowEmpty: true })
     categoryToDelete.value = null
     await fetchTripData()
-    toast.success(res.message || 'Категорію видалено.')
+    toast.success(res?.message || 'Категорію видалено.')
   } catch (error) {
     toast.error(error.message)
   } finally {
@@ -488,7 +505,7 @@ const addItem = async (payload) => {
       quantity: payload.quantity ?? 1,
       note: payload.note || null,
       is_critical: payload.is_critical ?? false
-    })
+    }, { allowEmpty: true })
 
     await fetchTripData()
     toast.success("Річ додано до списку.")
@@ -506,8 +523,8 @@ const toggleItemAssignment = async (item) => {
   pendingItemId.value = item.id
   try {
     const updated = assignedByMe
-      ? await api.delete(`/items/${item.id}/assign`)
-      : await api.post(`/items/${item.id}/assign`, { quantity: 1 })
+      ? await api.delete(`/items/${item.id}/assign`, undefined, itemResponse)
+      : await api.post(`/items/${item.id}/assign`, { quantity: 1 }, itemResponse)
 
     // бекенд повертає повний ItemResponse — оновлюємо лише цю річ у списку,
     // не перезавантажуючи весь чекліст
@@ -517,7 +534,7 @@ const toggleItemAssignment = async (item) => {
     toast.error(error.message)
     // Навіть при помилці синхронізуємо список, щоб чекбокс повернувся
     // до фактичного стану на сервері.
-    await reloadItemsAndStats()
+    if (error.status !== 429) await reloadItemsAndStats()
   } finally {
     if (pendingItemId.value === item.id) pendingItemId.value = null
   }
@@ -528,13 +545,13 @@ const changeMyQuantity = async ({ itemId, quantity }) => {
   pendingItemId.value = itemId
   try {
     const updated = quantity <= 0
-      ? await api.delete(`/items/${itemId}/assign`)
-      : await api.post(`/items/${itemId}/assign`, { quantity })
+      ? await api.delete(`/items/${itemId}/assign`, undefined, itemResponse)
+      : await api.post(`/items/${itemId}/assign`, { quantity }, itemResponse)
     applyItemUpdate(updated)
     await refreshTripStats()
   } catch (error) {
     toast.error(error.message)
-    await reloadItemsAndStats()
+    if (error.status !== 429) await reloadItemsAndStats()
   } finally {
     if (pendingItemId.value === itemId) pendingItemId.value = null
   }
@@ -544,7 +561,7 @@ const changeMyQuantity = async ({ itemId, quantity }) => {
 const unassignOther = async ({ item, user }) => {
   pendingItemId.value = item.id
   try {
-    const updated = await api.delete(`/items/${item.id}/assign?user_id=${user.id}`)
+    const updated = await api.delete(`/items/${item.id}/assign?user_id=${user.id}`, undefined, itemResponse)
     toast.success(`Позначку ${displayUser(user)} знято. Річ знову вільна.`)
     applyItemUpdate(updated)
     await refreshTripStats()
@@ -565,7 +582,7 @@ const updateItemQuantity = async ({ id, quantity }) => {
   }
 
   try {
-    await api.patch(`/items/${id}`, { quantity: qty })
+    await api.patch(`/items/${id}`, { quantity: qty }, { allowEmpty: true })
     await fetchTripData()
     toast.success('Кількість оновлено.')
   } catch (error) {
@@ -578,7 +595,7 @@ const unmarkCritical = async (item) => {
   if (!confirm(`Зняти мітку «Важлива» з речі "${item.name}"? Після цього її можна буде видалити.`)) return
 
   try {
-    await api.patch(`/items/${item.id}`, { is_critical: false })
+    await api.patch(`/items/${item.id}`, { is_critical: false }, { allowEmpty: true })
     await fetchTripData()
     toast.success('Мітку «Важлива» знято.')
   } catch (error) {
@@ -589,7 +606,7 @@ const unmarkCritical = async (item) => {
 // Перенесення речі в іншу категорію через drag & drop (тільки організатор або автор речі)
 const moveItem = async ({ itemId, categoryId }) => {
   try {
-    await api.patch(`/items/${itemId}`, { category_id: categoryId })
+    await api.patch(`/items/${itemId}`, { category_id: categoryId }, { allowEmpty: true })
     await fetchTripData()
     toast.success('Річ переміщено.')
   } catch (error) {
@@ -605,7 +622,7 @@ const renameItem = async ({ id, name }) => {
   }
 
   try {
-    await api.patch(`/items/${id}`, { name: name.trim() })
+    await api.patch(`/items/${id}`, { name: name.trim() }, { allowEmpty: true })
 
     await fetchTripData()
     toast.success('Річ перейменовано.')
@@ -619,7 +636,7 @@ const deleteItem = async (itemId) => {
   if (!confirm('Видалити цю річ зі списку?')) return
 
   try {
-    await api.delete(`/items/${itemId}`)
+    await api.delete(`/items/${itemId}`, undefined, { allowEmpty: true })
     await fetchTripData()
     toast.success('Річ видалено.')
   } catch (error) {
@@ -635,7 +652,7 @@ const renameTrip = async (newTitle) => {
   }
 
   try {
-    await api.patch(`/trips/${tripId.value}`, { title: newTitle.trim() })
+    await api.patch(`/trips/${tripId.value}`, { title: newTitle.trim() }, { allowEmpty: true })
 
     await fetchTripData()
     toast.success('Поїздку перейменовано.')
@@ -649,7 +666,7 @@ const archiveTrip = async () => {
   if (!confirm('Архівувати поїздку? Вона зникне зі списку активних, але всі дані збережуться.')) return
 
   try {
-    const fresh = await api.post(`/trips/${tripId.value}/archive`)
+    const fresh = await api.post(`/trips/${tripId.value}/archive`, undefined, tripResponse)
     trip.value = fresh
     toast.success('Поїздку заархівовано.')
   } catch (error) {
@@ -659,7 +676,7 @@ const archiveTrip = async () => {
 
 const unarchiveTrip = async () => {
   try {
-    const fresh = await api.post(`/trips/${tripId.value}/unarchive`)
+    const fresh = await api.post(`/trips/${tripId.value}/unarchive`, undefined, tripResponse)
     trip.value = fresh
     toast.success('Поїздку повернуто з архіву.')
   } catch (error) {
@@ -670,7 +687,7 @@ const unarchiveTrip = async () => {
 // Зміна дат поїздки (тільки організатор)
 const changeTripDates = async ({ start_date, end_date }) => {
   try {
-    const fresh = await api.patch(`/trips/${tripId.value}`, { start_date, end_date })
+    const fresh = await api.patch(`/trips/${tripId.value}`, { start_date, end_date }, tripResponse)
     trip.value = fresh
     toast.success('Дати поїздки збережено.')
   } catch (error) {
@@ -678,21 +695,23 @@ const changeTripDates = async ({ start_date, end_date }) => {
   }
 }
 
-const fetchCurrentUser = async () => {
-  try {
-    const me = await api.get('/users/me')
-    currentUserId.value = me?.id ?? null
-  } catch {
-    // 401 — api сам перекидає на /login
-  }
-}
-
 const loadTrip = async () => {
   const seq = ++tripSeq.value
+  const session = auth.captureSession()
+  const isCurrent = () => seq === tripSeq.value && session.isCurrent()
   isLoading.value = true
-  await fetchCurrentUser()
-  if (seq !== tripSeq.value) return
-  await fetchTripData()
+  currentUserId.value = null
+  currentUserError.value = ''
+  try {
+    const me = await api.get('/users/me', { validate: hasCurrentUserData })
+    if (!isCurrent()) return
+    currentUserId.value = me.id
+    await fetchTripData()
+  } catch (error) {
+    if (isCurrent()) currentUserError.value = error.message
+  } finally {
+    if (seq === tripSeq.value) isLoading.value = false
+  }
 }
 
 // переміщення між поїздками без розмонтування компонента (меню, посилання) —
@@ -716,6 +735,7 @@ watch(() => route.params.id, () => {
 })
 
 onMounted(loadTrip)
+onBeforeUnmount(() => { tripSeq.value++ })
 onMounted(() => window.addEventListener('focus', onTripFocus))
 onUnmounted(() => window.removeEventListener('focus', onTripFocus))
 
@@ -724,6 +744,10 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
 <template>
   <div class="trip-detail-container">
     <div v-if="isLoading" class="loading">Завантаження поїздки...</div>
+    <div v-else-if="currentUserId === null" class="error">
+      <p role="alert">Не вдалося завантажити дані поточного користувача. {{ currentUserError }}</p>
+      <button type="button" class="btn-cancel" @click="loadTrip">Спробувати ще раз</button>
+    </div>
     <div v-else-if="accessError" class="access-denied-card">
       <div class="access-icon">🔒</div>
       <h2>У вас немає доступу до цієї поїздки</h2>
