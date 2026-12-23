@@ -28,7 +28,10 @@ async function mountProfile(loadUser) {
   })
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/profile', component: ProfileView }],
+    routes: [
+      { path: '/profile', component: ProfileView },
+      { path: '/login', name: 'Login', component: { render: () => null } },
+    ],
   })
   await router.push('/profile')
   const wrapper = mount(ProfileView, {
@@ -155,4 +158,29 @@ test('late profile, password and account deletion results cannot change a differ
   await flushPromises()
   expectToken('new-account-token')
   expect(auth.username.value).toBe('marta')
+})
+
+test('confirmed account deletion removes only that account’s recoverable pending records', async () => {
+  const wrapper = await mountProfile()
+  const own = 'trip-finance:1:1'
+  const other = 'trip-finance:1:2'
+  const saved = JSON.stringify({ recoverAfter401: true, operation: {
+    kind: 'reversal', id: 23, payload: { expected_finance_version: 7 },
+  } })
+  sessionStorage.setItem(own, saved)
+  sessionStorage.setItem(other, saved)
+  try {
+    api.get.mockResolvedValueOnce({ can_delete: true, trips_requiring_transfer: [], trips_to_delete: [], trips_to_archive: [], unsettled_balances: [] })
+    vi.spyOn(api, 'delete').mockResolvedValueOnce(null)
+    await wrapper.get('.danger-btn').trigger('click')
+    await flushPromises()
+    await wrapper.get('#delete-account-password').setValue('current-password')
+    await wrapper.get('form:has(#delete-account-password)').trigger('submit')
+    await flushPromises()
+    expect(auth.accessToken.value).toBe('')
+    expect(sessionStorage.getItem(own)).toBeNull()
+    expect(sessionStorage.getItem(other)).toBe(saved)
+  } finally {
+    sessionStorage.removeItem(other)
+  }
 })

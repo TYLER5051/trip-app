@@ -331,6 +331,7 @@ const deleteAccount = async () => {
   if (!accountStatus.value?.can_delete || !deletePassword.value || isDeleting.value || isLoadingAccountStatus.value) return
   if (isChangingPassword.value || isChangingUsername.value || isSavingAvatarColor.value) return
   const isCurrent = captureOperation()
+  const deletedUserId = profile.value?.id
   deleteError.value = ''
   isDeleting.value = true
   let conflictMessage = ''
@@ -338,7 +339,7 @@ const deleteAccount = async () => {
     await api.delete('/users/me', { current_password: deletePassword.value }, { allowEmpty: true })
     if (!isCurrent()) return
     deletePassword.value = ''
-    auth.clearSession()
+    auth.clearSession({ deletedUserId })
     await navigate({ name: 'Login' }, { block: true })
   } catch (error) {
     if (!isCurrent()) return

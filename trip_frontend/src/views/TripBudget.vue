@@ -3,7 +3,9 @@ import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch, nextTick
 import { toast } from 'vue3-toastify'
 import api from '../services/api'
 import auth from '../stores/auth'
-import { formatMoney, toDecimalString } from '../utils/money'
+import { financeReviewSlot } from '../utils/financeReview'
+import { financePendingSlot } from '../utils/financePending'
+import { formatMoney, validateRecordAmount } from '../utils/money'
 import { deletedAccountLabel, isDeletedUsername } from '../utils/userDisplay'
 import TripExpenseForm from './TripExpenseForm.vue'
 import TripSettlement from './TripSettlement.vue'
@@ -19,6 +21,7 @@ const props = defineProps({
   membershipVersion: { type: Number, default: 0 },
   refreshMembership: { type: Function, required: true },
   captureTrip: { type: Function, default: null },
+  captureTripRead: { type: Function, default: null },
 })
 
 const emit = defineEmits(['changed', 'access-changed'])
@@ -63,44 +66,66 @@ const transactionNumbers = computed(() => new Map(
 const isRefreshingFinance = ref(false)
 const isWritingSettlement = ref(false)
 const financeNotice = ref('')
+const noticeScope = ref('records')
 const financeReadErrors = ref({})
-const updateError = computed(() => {
+const readErrors = computed(() => {
   const errors = { ...financeReadErrors.value }
   if (memberSyncError.value) errors[memberSyncError.value.source] ??= memberSyncError.value.message
-  return [...new Set(Object.values(errors))].join(' ')
+  return errors
 })
-const historyUnavailable = ref(false)
-const financeUnavailable = ref(true)
+function groupReadErrors(errors) {
+  const grouped = new Map()
+  for (const [source, message] of Object.entries(errors)) {
+    if (!message) continue
+    if (!grouped.has(message)) grouped.set(message, [])
+    grouped.get(message).push(source)
+  }
+  return [...grouped].map(([message, sections]) => ({ message, sections }))
+}
+const sharedReadErrors = computed(() => groupReadErrors(readErrors.value).filter(group => group.sections.length > 1))
+const sectionError = section => sharedReadErrors.value.some(group => group.sections.includes(section)) ? '' : readErrors.value[section]
+const expenseReadErrors = computed(() => groupReadErrors({
+  overview: readErrors.value.overview, records: readErrors.value.records, members: readErrors.value.members,
+}).map(group => group.message))
+const settlementReadErrors = computed(() => [...new Set([readErrors.value.settlement, readErrors.value.members,
+  ...(pending.value?.kind === 'reversal' ? [readErrors.value.history] : []),
+].filter(Boolean))])
+const historyLoaded = ref(false)
+const historyUnavailable = computed(() => !!financeReadErrors.value.history)
+const financeUnavailable = computed(() => !overview.value || !!financeReadErrors.value.overview)
+const recordsLoaded = computed(() => offset.value > 0)
+const reviewed = ref({})
 
 const contributionAmount = ref('')
 const contributionNote = ref('')
 
 const { tripId, currentUserId } = props
+const reviews = ['contributions', 'expenses'].map(kind => ({ kind, ...financeReviewSlot(tripId, currentUserId, kind) }))
+const blockedCreate = kind => reviews.some(slot => slot.kind === kind && !!slot.state.id)
+const reviewNeeded = computed(() => reviews.filter(({ state }) => state.id && !state.inFlight))
+const reviewStorageError = computed(() => reviews.some(({ state }) => state.error))
+const reviewLabels = { contributions: 'внеску', expenses: 'витрати' }
+const readyReviews = computed(() => reviewNeeded.value.filter(canAcknowledge))
+const reviewListRead = computed(() => reviewNeeded.value.length > 0 && !financeReadErrors.value.records &&
+  reviewNeeded.value.every(({ kind, state }) => reviewed.value[kind] === state.id))
 const budgetUrl = () => `/trips/${tripId}/budget`
 const inTrip = props.captureTrip?.(tripId) ?? auth.captureSession().isCurrent
 let disposed = false
 const isCurrent = () => !disposed && inTrip() && props.tripId === tripId && props.currentUserId === currentUserId
+const captureTripRead = () => {
+  const inTripRead = props.captureTripRead?.(tripId)
+  return () => isCurrent() && (!inTripRead || inTripRead())
+}
 onBeforeUnmount(() => { disposed = true })
 
-const pendingKey = `trip-finance:${tripId}:${currentUserId}`
-const sessionVersion = auth.sessionVersion.value
-const pending = ref(null)
-try {
-  pending.value = JSON.parse(sessionStorage.getItem(pendingKey))
-} catch {
-  pending.value = null
-}
+const pendingSlot = financePendingSlot(tripId, currentUserId)
+const { pending } = pendingSlot
+const pendingStorageError = 'Не вдалося прочитати збережений фінансовий запит. Перевірте доступ браузера до сховища й спробуйте ще раз.'
 
-function setPending(operation) {
-  if (sessionVersion !== auth.sessionVersion.value) return
-  const previous = pending.value
-  pending.value = operation
-  try {
-    if (operation) sessionStorage.setItem(pendingKey, JSON.stringify(operation))
-    else if (sessionStorage.getItem(pendingKey) === JSON.stringify(previous)) sessionStorage.removeItem(pendingKey)
-  } catch {
-    return
-  }
+function readRetryPending() {
+  const operation = pendingSlot.read()
+  if (operation === undefined && isCurrent()) toast.error(pendingStorageError)
+  return operation
 }
 
 const balancesByUser = computed(() => new Map((overview.value?.participants || []).map(p => [p.user.id, p])))
@@ -124,7 +149,9 @@ const financeBusy = computed(() => isRefreshingFinance.value || isWritingSettlem
 const syncedMembershipVersion = ref(props.membershipVersion)
 const membershipChanged = computed(() => syncedMembershipVersion.value !== props.membershipVersion)
 const actionsBusy = computed(() => financeBusy.value || isLoadingMore.value || membershipChanged.value || isSyncingMembers.value)
-const crudDisabled = computed(() => props.isArchived || !overview.value || financeUnavailable.value || actionsBusy.value || !!pending.value)
+const crudDisabled = computed(() => props.isArchived || financeUnavailable.value || !recordsLoaded.value ||
+  !!financeReadErrors.value.records || !!memberSyncError.value || actionsBusy.value || !!pending.value)
+const settlementBlocked = computed(() => !settlement.value || !!financeReadErrors.value.settlement || !!memberSyncError.value)
 const canManageContribution = (c) =>
   props.currentUserId === props.ownerId || props.currentUserId === c.user?.id
 
@@ -178,20 +205,13 @@ const fetchOverview = async () => {
 }
 
 const fetchTransactions = async () => {
-  try {
-    const fresh = await api.get(`${budgetUrl()}/transactions`)
-    if (!isCurrent()) return
-    transactions.value = fresh
-    historyUnavailable.value = false
-  } catch (error) {
-    if (!isCurrent()) return
-    historyUnavailable.value = true
-    throw error
-  }
+  const fresh = await api.get(`${budgetUrl()}/transactions`)
+  if (!isCurrent()) return
+  transactions.value = fresh
+  historyLoaded.value = true
 }
 
 const fetchSettlement = async () => {
-  settlement.value = null
   const fresh = await api.get(`${budgetUrl()}/settlement`)
   if (isCurrent()) settlement.value = fresh
 }
@@ -212,6 +232,7 @@ const fetchList = async (reset) => {
   const data = await api.get(`${budgetUrl()}?${params.toString()}`)
   if (!isCurrent()) return
   if (reset) {
+    reviewed.value = {}
     contributions.value = data.contributions
     expenses.value = data.expenses
   } else {
@@ -230,35 +251,44 @@ function refreshFinance(options = {}) {
   return financeRefresh
 }
 
-async function loadFinance({ records = false, notice = '' } = {}) {
+const readFailure = error => {
+  if (error.kind === 'network' || error.status === 429) return error.message
+  if (error.status === 403) return 'Доступ до даних обмежено.'
+  if (error.status === 404) return 'Дані не знайдено.'
+  if (error.status >= 500) return 'Сервер не зміг завантажити дані.'
+  return 'Не вдалося завантажити дані.'
+}
+
+async function loadFinance({ records = false, notice = '', scope = 'records', failedOnly = false } = {}) {
   isRefreshingFinance.value = true
   financeNotice.value = notice
+  noticeScope.value = scope
   try {
-    const reads = [
-      ['overview', fetchOverview(), 'Не вдалося оновити баланси.'],
-      ['history', fetchTransactions(), 'Не вдалося оновити фінансову історію.'],
+    const readers = [
+      ['overview', fetchOverview],
+      ['history', fetchTransactions],
+      ['settlement', fetchSettlement],
+      ['records', () => fetchList(true)],
     ]
-    if (showSettlementModal.value || financeReadErrors.value.settlement) {
-      reads.push(['settlement', fetchSettlement(), 'Не вдалося оновити взаєморозрахунки.'])
-    } else settlement.value = null
-    if (records) reads.push(['records', fetchList(true), 'Не вдалося оновити внески та витрати.'])
-    const results = await Promise.allSettled(reads.map(([, request]) => request))
+    const reads = readers.filter(([key]) => financeReadErrors.value[key] || (!failedOnly && (
+      key === 'overview' || key === 'history' || (key === 'settlement' && showSettlementModal.value) || (key === 'records' && records)
+    )))
+    const results = await Promise.allSettled(reads.map(([, read]) => read()))
     if (!isCurrent()) return
     const errors = { ...financeReadErrors.value }
-    reads.forEach(([key, , message], index) => {
+    reads.forEach(([key], index) => {
       const result = results[index]
-      if (result.status === 'rejected') errors[key] = result.reason.status === 429 ? result.reason.message : message
+      if (result.status === 'rejected') errors[key] = readFailure(result.reason)
       else delete errors[key]
     })
     financeReadErrors.value = errors
-    financeUnavailable.value = !!errors.overview
   } finally {
     if (isCurrent()) isRefreshingFinance.value = false
   }
 }
 
 let memberRefresh
-function syncExpenseMembers() {
+function syncExpenseMembers({ failedOnly = false } = {}) {
   if (!isCurrent()) return
   if (memberRefresh) return memberRefresh
   isSyncingMembers.value = true
@@ -266,7 +296,7 @@ function syncExpenseMembers() {
   const sync = async () => {
     try {
       const [tripResult] = await Promise.allSettled([
-        props.refreshMembership(), refreshFinance({ records: true, notice: financeNotice.value }),
+        props.refreshMembership(), refreshFinance({ records: true, notice: financeNotice.value, scope: noticeScope.value, failedOnly }),
       ])
       if (!isCurrent()) return false
       if (tripResult.status === 'rejected') throw tripResult.reason
@@ -287,7 +317,7 @@ function syncExpenseMembers() {
       return true
     } catch (error) {
       if (!isCurrent()) return false
-      memberSyncError.value = { source: 'members', message: `Не вдалося оновити учасників: ${error.message}` }
+      memberSyncError.value = { source: 'members', message: readFailure(error) }
       return false
     }
   }
@@ -298,10 +328,27 @@ function syncExpenseMembers() {
   return memberRefresh
 }
 
-function retryBudgetUpdate() {
-  if (actionsBusy.value) return
-  if (memberSyncError.value || showExpenseForm.value) return syncExpenseMembers()
-  return refreshFinance({ records: true })
+async function retryBudgetUpdate() {
+  if (!isCurrent() || actionsBusy.value) return
+  if (reviewNeeded.value.length || reviewStorageError.value) {
+    const checking = Object.fromEntries(reviews.filter(slot => !slot.state.inFlight).map(slot => [slot.kind, slot.read()]))
+    reviewed.value = {}
+    await refreshFinance({ records: true, notice: financeNotice.value, scope: noticeScope.value })
+    if (isCurrent() && recordsLoaded.value && !financeReadErrors.value.records) reviewed.value = checking
+    return
+  }
+  const failedOnly = !financeNotice.value && Object.keys(financeReadErrors.value).length > 0
+  if (memberSyncError.value || showExpenseForm.value) return syncExpenseMembers({ failedOnly })
+  return refreshFinance({ records: true, failedOnly })
+}
+
+function canAcknowledge({ kind, state }) {
+  return !!state.id && !state.inFlight && reviewed.value[kind] === state.id && !hasMore.value && !financeReadErrors.value.records
+}
+
+function acknowledgeReconciliation(slot) {
+  if (!isCurrent() || actionsBusy.value || !canAcknowledge(slot)) return
+  slot.clear(reviewed.value[slot.kind])
 }
 
 watch([membershipChanged, financeBusy, isLoadingMore, isSyncingMembers], ([changed, busy, loadingMore, syncing]) => {
@@ -321,12 +368,12 @@ function onBudgetFocus() {
 }
 
 const loadMore = async () => {
-  if (!isCurrent() || actionsBusy.value) return
+  if (!isCurrent() || actionsBusy.value || financeReadErrors.value.records) return
   isLoadingMore.value = true
   try {
     await fetchList(false)
   } catch (error) {
-    if (isCurrent()) toast.error(error.message)
+    if (isCurrent()) financeReadErrors.value = { ...financeReadErrors.value, records: readFailure(error) }
   } finally {
     if (isCurrent()) isLoadingMore.value = false
   }
@@ -337,23 +384,59 @@ const refresh = async () => {
   if (isCurrent()) emit('changed')
 }
 
-async function handleRecordError(error, closeForm = () => {}) {
+const unknownRecordOutcome = error => error.outcomeUnknown || !error.status || error.status >= 500
+
+async function postRecord(kind, payload) {
+  const slot = reviews.find(review => review.kind === kind)
+  const id = newIdempotencyKey()
+  if (!isCurrent() || !slot.claim(id)) {
+    if (isCurrent() && slot.state.error) toast.error('Не вдалося зберегти вимогу звірки. Запит не надіслано.')
+    return false
+  }
+  let confirmed = true
+  try {
+    if (!isCurrent()) return false
+    await api.post(`${budgetUrl()}/${kind}`, payload)
+    return true
+  } catch (error) {
+    confirmed = !unknownRecordOutcome(error)
+    throw error
+  } finally {
+    slot.finish(id, confirmed)
+  }
+}
+
+async function handleRecordError(error, closeForm = () => {}, { create = false } = {}) {
   if (!isCurrent()) return
-  toast.error(error.message)
-  if (error.outcomeUnknown || error.status === 409 || !error.status || error.status >= 500) {
+  const unknown = unknownRecordOutcome(error)
+  if (unknown && create) {
+    closeForm()
+    return
+  }
+  if (error.status === 404) {
+    closeForm()
+    await refreshFinance({ records: true, notice: 'Запис більше недоступний. Перевірте оновлений список.' })
+  } else if (error.status === 403) {
+    closeForm()
+    noticeScope.value = 'records'
+    financeNotice.value = 'Дію відхилено. Перевірте актуальні права та записи.'
+    await syncExpenseMembers()
+  } else if (unknown || error.status === 409) {
     if (error.status !== 409) closeForm()
     const notice = error.status === 409
       ? 'Дані змінилися. Перевірте оновлені записи перед повторною дією.'
       : 'Результат запису невідомий. Перевірте список, перш ніж повторювати дію.'
     await refreshFinance({ records: true, notice })
-  }
+  } else toast.error(error.message)
 }
 
 const openAddContribution = () => {
+  if (!isCurrent() || crudDisabled.value || blockedCreate('contributions')) return
   contributionModal.value = { mode: 'create', record: null }
 }
 
 const openEditContribution = (record) => {
+  if (!isCurrent() || crudDisabled.value || !canChangeContribution(record)) return
   contributionModal.value = { mode: 'edit', record }
 }
 
@@ -367,44 +450,42 @@ watch(contributionModal, (modal) => {
   contributionNote.value = modal.record?.note || ''
 })
 
-const contributionAmountNum = computed(() => {
-  const n = Number(contributionAmount.value)
-  return Number.isFinite(n) && n > 0 ? n : 0
-})
-
-const canSubmitContribution = computed(() => contributionAmountNum.value > 0)
+const contributionMoney = computed(() => validateRecordAmount(contributionAmount.value))
 
 const submitContribution = () => {
-  if (!canSubmitContribution.value || crudDisabled.value || isLoadingMore.value) return
-  saveContribution({ amount: contributionAmountNum.value, note: contributionNote.value })
+  if (!contributionMoney.value.amount || crudDisabled.value || isLoadingMore.value) return
+  saveContribution({ amount: contributionMoney.value.amount, note: contributionNote.value })
 }
 
 const saveContribution = async ({ amount, note }) => {
-  if (!isCurrent()) return
-  const isEdit = contributionModal.value?.mode === 'edit'
-  if (isEdit && !canChangeContribution(contributionModal.value.record)) return
+  if (!isCurrent() || crudDisabled.value || !contributionModal.value) return
+  const { mode, record } = contributionModal.value
+  const isEdit = mode === 'edit'
+  if (isEdit && !canChangeContribution(record)) return
   isSavingContribution.value = true
   try {
-    const body = { amount: toDecimalString(amount), note: note.trim() || null }
+    const body = { amount, note: note.trim() || null }
+    if (!isCurrent()) return
     if (isEdit) {
-      await api.patch(`${budgetUrl()}/contributions/${contributionModal.value.record.id}`, body)
-    } else {
-      await api.post(`${budgetUrl()}/contributions`, body)
-    }
+      await api.patch(`${budgetUrl()}/contributions/${record.id}`, body)
+    } else if (!(await postRecord('contributions', body))) return
     if (!isCurrent()) return
     toast.success(isEdit ? 'Внесок оновлено.' : 'Внесок додано до банку.')
     contributionModal.value = null
     await refresh()
   } catch (error) {
-    await handleRecordError(error, () => { contributionModal.value = null })
+    await handleRecordError(error, () => { contributionModal.value = null }, { create: !isEdit })
   } finally {
     if (isCurrent()) isSavingContribution.value = false
   }
 }
 
 const deleteContribution = async (record) => {
-  if (!isCurrent() || crudDisabled.value || isLoadingMore.value || !canChangeContribution(record)) return
+  const isReadCurrent = captureTripRead()
+  const canDelete = () => isReadCurrent() && !crudDisabled.value && canChangeContribution(record)
+  if (!canDelete()) return
   if (!confirm(`Видалити внесок ${formatMoney(record.amount)}? Банк зменшиться на цю суму.`)) return
+  if (!canDelete()) return
   isDeleting.value = true
   try {
     await api.delete(`${budgetUrl()}/contributions/${record.id}`, undefined, { allowEmpty: true })
@@ -419,21 +500,24 @@ const deleteContribution = async (record) => {
 }
 
 const openAddExpense = async () => {
-  if (showExpenseForm.value) return
-  if (!(await syncExpenseMembers()) || !isCurrent() || crudDisabled.value) return
+  const isReadCurrent = captureTripRead()
+  if (!isReadCurrent() || showExpenseForm.value || blockedCreate('expenses')) return
+  if (!(await syncExpenseMembers()) || !isReadCurrent() || showExpenseForm.value || crudDisabled.value || blockedCreate('expenses')) return
   editingExpenseMissing.value = false
   editingExpense.value = null
   showExpenseForm.value = true
 }
 
 const openEditExpense = async record => {
-  if (showExpenseForm.value) return
-  if (!(await syncExpenseMembers()) || !isCurrent() || crudDisabled.value) return
-  if (!canChangeExpense(record)) {
+  const isReadCurrent = captureTripRead()
+  if (!isReadCurrent() || showExpenseForm.value) return
+  if (!(await syncExpenseMembers()) || !isReadCurrent() || showExpenseForm.value || crudDisabled.value) return
+  const fresh = expenses.value.find(expense => expense.id === record.id)
+  if (!fresh || !canChangeExpense(fresh)) {
     toast.error('Ця витрата більше недоступна для редагування.')
     return
   }
-  editingExpense.value = record
+  editingExpense.value = fresh
   editingExpenseMissing.value = false
   showExpenseForm.value = true
 }
@@ -445,15 +529,15 @@ const closeExpenseForm = () => {
 }
 
 const saveExpense = async (payload) => {
-  const isEdit = !!editingExpense.value
-  if (!isCurrent() || crudDisabled.value || memberSyncError.value || expenseEditBlocked.value) return
+  if (!isCurrent() || !showExpenseForm.value || crudDisabled.value || memberSyncError.value || expenseEditBlocked.value) return
+  const record = editingExpense.value
+  const isEdit = !!record
   isSavingExpense.value = true
   try {
+    if (!isCurrent()) return
     if (isEdit) {
-      await api.patch(`${budgetUrl()}/expenses/${editingExpense.value.id}`, payload)
-    } else {
-      await api.post(`${budgetUrl()}/expenses`, payload)
-    }
+      await api.patch(`${budgetUrl()}/expenses/${record.id}`, payload)
+    } else if (!(await postRecord('expenses', payload))) return
     if (!isCurrent()) return
     toast.success(isEdit ? 'Витрату оновлено.' : 'Витрату додано.')
     showExpenseForm.value = false
@@ -469,15 +553,17 @@ const saveExpense = async (payload) => {
       'Не можна змінювати внесок колишнього або видаленого учасника',
       'Поїздку архівовано — зміни недоступні',
     ]
-    if ((error.status === 400 && membershipErrors.includes(error.message)) || [403, 404].includes(error.status)) {
-      toast.error(error.message)
+    if ((error.status === 400 && membershipErrors.includes(error.message)) || error.status === 403 || (isEdit && error.status === 404)) {
+      noticeScope.value = 'records'
+      financeNotice.value = error.message
       if (isEdit && error.status === 404) editingExpenseMissing.value = true
-      await syncExpenseMembers()
+      if (error.status === 404) await refreshFinance({ records: true, notice: financeNotice.value })
+      else await syncExpenseMembers()
     } else {
       await handleRecordError(error, () => {
         showExpenseForm.value = false
         editingExpense.value = null
-      })
+      }, { create: !isEdit })
     }
   } finally {
     if (isCurrent()) isSavingExpense.value = false
@@ -485,8 +571,11 @@ const saveExpense = async (payload) => {
 }
 
 const deleteExpense = async (record) => {
-  if (!isCurrent() || crudDisabled.value || memberSyncError.value || !canChangeExpense(record)) return
+  const isReadCurrent = captureTripRead()
+  const canDelete = () => isReadCurrent() && !crudDisabled.value && !memberSyncError.value && canChangeExpense(record)
+  if (!canDelete()) return
   if (!confirm(`Видалити витрату «${record.name}» на ${formatMoney(record.amount)}?`)) return
+  if (!canDelete()) return
   isDeleting.value = true
   try {
     await api.delete(`${budgetUrl()}/expenses/${record.id}`, undefined, { allowEmpty: true })
@@ -515,34 +604,53 @@ function newIdempotencyKey() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-async function sendFinanceOperation(operation, { retry = false } = {}) {
-  if (!isCurrent()) return
+async function sendFinanceOperation(operation, { retry = false, isReadCurrent = isCurrent } = {}) {
   const endpoint = operation.kind === 'settlement' ? '/settlements' : `/transactions/${operation.id}/reversal`
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 20000)
   let result
   try {
+    if (!isReadCurrent()) return
+    if (retry) {
+      if (readRetryPending() !== operation) return
+    } else {
+      const claimed = pendingSlot.claim(operation)
+      if (claimed === undefined && isCurrent()) {
+        toast.error('Не вдалося зберегти фінансовий запит у браузері. Запит не надіслано.')
+      }
+      if (!claimed) return
+    }
+    if (!isReadCurrent()) {
+      if (!retry) pendingSlot.clear(operation)
+      return
+    }
+    if (retry) pendingSlot.retried.add(operation)
     result = await api.post(`${budgetUrl()}${endpoint}`, operation.payload, {
       signal: controller.signal,
       validate: data => Number.isSafeInteger(data.id) && data.id > 0,
+      onUnauthorized: retry ? () => pendingSlot.preserve(operation) : undefined,
     })
   } catch (error) {
+    if (pendingSlot.read() !== operation) return
+    const unknown = error.outcomeUnknown || !error.status || error.status >= 500
+    const keepPending = retry || pendingSlot.retried.has(operation)
+    if (!unknown && !keepPending && !pendingSlot.clear(operation)) return
     if (!isCurrent()) return
+    const rejection = keepPending ? `${error.message} Результат попередньої спроби досі невідомий.` : error.message
     if (error.status === 429) {
-      if (!retry) setPending(null)
-      toast.error(retry ? `${error.message} Результат попередньої спроби досі невідомий.` : error.message)
+      toast.error(rejection)
       return
     }
-    if (error.outcomeUnknown || !error.status || error.status >= 500) {
+    if (unknown) {
       toast.error('Немає підтвердження результату. Повторіть той самий запит із бюджету.')
       return
     }
-    setPending(null)
     if (error.status === 409) {
-      toast.error(error.message)
-      await refreshFinance({ records: true, notice: 'Фінансові дані змінилися. Перевірте оновлені дані перед новим підтвердженням.' })
+      const notice = keepPending ? 'Результат попередньої спроби досі невідомий.'
+        : 'Фінансові дані змінилися. Перевірте оновлені дані перед новим підтвердженням.'
+      await refreshFinance({ records: true, notice, scope: 'settlement' })
     } else {
-      toast.error(error.message)
+      toast.error(rejection)
       if (error.status === 403 || error.status === 404) emit('access-changed')
       if ([400, 403, 404].includes(error.status)) await refreshFinance({ records: true })
     }
@@ -550,18 +658,18 @@ async function sendFinanceOperation(operation, { retry = false } = {}) {
   } finally {
     clearTimeout(timeout)
   }
-  if (!isCurrent()) return
-  setPending(null)
+  const resolution = pendingSlot.resolve(operation)
+  if (!resolution || !isCurrent()) return
   const message = operation.kind === 'reversal' ? 'Розрахунок скасовано.' : result.is_reversed
     ? 'Запит уже був виконаний, але цей розрахунок згодом скасували.' : 'Розрахунок підтверджено.'
   toast.success(message)
+  if (resolution.cleanupFailed) toast.error('Фінансовий запит виконано, але не вдалося видалити його запис зі сховища браузера.')
   await refreshFinance()
 }
 
 async function runFinanceOperation(operation) {
-  if (!isCurrent() || actionsBusy.value || (pending.value && pending.value !== operation)) return
+  if (!isCurrent() || actionsBusy.value || pending.value) return
   isWritingSettlement.value = true
-  setPending(operation)
   try {
     await sendFinanceOperation(operation)
   } finally {
@@ -570,30 +678,37 @@ async function runFinanceOperation(operation) {
 }
 
 function confirmSettlement(payload) {
-  if (pending.value || !settlement.value || payload.expected_finance_version !== settlement.value.finance_version ||
+  if (!isCurrent() || pending.value || settlementBlocked.value || payload.expected_finance_version !== settlement.value.finance_version ||
     (props.currentUserId !== props.ownerId && props.currentUserId !== payload.to_user_id)) return
   return runFinanceOperation({ kind: 'settlement', payload: { ...payload, idempotency_key: newIdempotencyKey() } })
 }
 
 async function retryFinanceOperation() {
-  const operation = pending.value
-  if (!isCurrent() || !operation || actionsBusy.value || retryUnavailable.value) return
+  if (!isCurrent()) return
+  const operation = readRetryPending()
+  if (!operation || actionsBusy.value || retryUnavailable.value) return
+  const isReadCurrent = captureTripRead()
+  const onUnauthorized = () => pendingSlot.preserve(operation)
   isWritingSettlement.value = true
   try {
-    const trip = await api.get(`/trips/${tripId}`, { validate: data => data.id === tripId })
-    if (!isCurrent()) return
-    const records = operation.kind === 'reversal' ? await api.get(`${budgetUrl()}/transactions`) : []
-    if (!isCurrent()) return
+    const trip = await api.get(`/trips/${tripId}`, { validate: data => data.id === tripId, onUnauthorized })
+    if (!isReadCurrent() || readRetryPending() !== operation) return
+    const records = operation.kind === 'reversal' ? await api.get(`${budgetUrl()}/transactions`, { onUnauthorized }) : []
+    if (!isReadCurrent() || readRetryPending() !== operation) return
     const ownerId = trip.owner?.id
-    if (ownerId !== props.ownerId) emit('access-changed')
+    const ownerChanged = ownerId !== props.ownerId
     if (!canRetryWithOwner(operation, ownerId, records)) {
+      if (ownerChanged) emit('access-changed')
+      if (!isCurrent()) return
       toast.error('Повтор цього запиту недоступний із поточними правами або розрахунок не знайдено.')
       await refreshFinance({ records: true })
       return
     }
-    await sendFinanceOperation(operation, { retry: true })
+    const sent = sendFinanceOperation(operation, { retry: true, isReadCurrent })
+    if (ownerChanged && isReadCurrent()) emit('access-changed')
+    await sent
   } catch (error) {
-    if (!isCurrent()) return
+    if (!isReadCurrent() || pendingSlot.read() !== operation) return
     toast.error(error.message)
     if (error.status === 403 || error.status === 404) emit('access-changed')
   } finally {
@@ -603,23 +718,28 @@ async function retryFinanceOperation() {
 
 function dismissUnavailableRetry() {
   if (!isCurrent() || !pending.value || actionsBusy.value || !retryUnavailable.value) return
-  setPending(null)
+  const operation = pending.value
+  if (readRetryPending() === operation && !pendingSlot.clear(operation)) {
+    toast.error('Не вдалося видалити збережений фінансовий запит зі сховища браузера.')
+  }
 }
 
 async function reverseTransaction(tx) {
-  if (!isCurrent() || actionsBusy.value || pending.value || tx.is_reversed || tx.type === 'reversal' ||
-    (props.currentUserId !== props.ownerId && props.currentUserId !== tx.created_by?.id)) return
+  const isReadCurrent = captureTripRead()
+  const canReverse = () => isReadCurrent() && !historyUnavailable.value && !memberSyncError.value && !pending.value && !tx.is_reversed && tx.type !== 'reversal' &&
+    (props.currentUserId === props.ownerId || props.currentUserId === tx.created_by?.id)
+  if (!canReverse() || actionsBusy.value) return
   isWritingSettlement.value = true
   try {
     const snapshot = await api.get(`${budgetUrl()}/settlement`)
-    if (!isCurrent()) return
+    if (!canReverse()) return
     const number = transactionNumbers.value.get(tx.id)
     if (!confirm(`Скасувати розрахунок${number == null ? '' : ` №${number}`} на ${formatMoney(tx.amount)}?`)) return
+    if (!canReverse()) return
     const operation = { kind: 'reversal', id: tx.id, payload: { expected_finance_version: snapshot.finance_version } }
-    setPending(operation)
-    await sendFinanceOperation(operation)
+    await sendFinanceOperation(operation, { isReadCurrent })
   } catch (error) {
-    if (isCurrent()) toast.error(error.message)
+    if (isReadCurrent()) toast.error(error.message)
   } finally {
     if (isCurrent()) isWritingSettlement.value = false
   }
@@ -635,10 +755,19 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
     <div v-if="isLoading && !overview" class="budget-loading">Завантаження бюджету...</div>
 
     <template v-else>
-      <div v-if="(financeNotice || updateError) && !showExpenseForm && !showSettlementModal" class="finance-notice" role="status">
+      <div v-if="(financeNotice || sharedReadErrors.length || sectionError('members')) && !showExpenseForm && !showSettlementModal" class="finance-notice" role="status">
         <span v-if="financeNotice">{{ financeNotice }}</span>
-        <span v-if="updateError">{{ updateError }}</span>
+        <span v-for="group in sharedReadErrors" :key="group.message">{{ group.message }}</span>
+        <span v-if="sectionError('members')">Учасники та права: {{ sectionError('members') }}</span>
         <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Оновити дані</button>
+      </div>
+      <div v-if="(reviewNeeded.length || reviewStorageError) && !showExpenseForm && !showSettlementModal" class="finance-notice review-notice" role="status">
+        <span v-if="reviewStorageError">Не вдалося прочитати або оновити запис звірки у сховищі браузера.</span>
+        <span v-if="reviewListRead && hasMore">Натисніть «Показати ще», щоб перевірити решту записів.</span>
+        <span v-else-if="reviewListRead">Перевірте, чи з’явився {{ reviewNeeded.length > 1 ? 'внесок або витрата' : reviewNeeded[0].kind === 'expenses' ? 'запис витрати' : 'внесок' }}, і завершіть звірку.</span>
+        <span v-else-if="reviewNeeded.length">Результат створення {{ reviewNeeded.map(slot => reviewLabels[slot.kind]).join(' та ') }} невідомий. Оновіть список для звірки.</span>
+        <button v-if="reviewListRead" type="button" class="btn-cancel" :disabled="actionsBusy || !readyReviews.length" @click="readyReviews.forEach(acknowledgeReconciliation)">Завершити звірку</button>
+        <button v-else type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Оновити список</button>
       </div>
       <div v-if="pending && !showSettlementModal" class="finance-notice" role="status">
         <span>{{ isWritingSettlement ? 'Надсилаємо запит…' : `Результат запиту невідомий: ${pendingDetails?.label}.` }}</span>
@@ -649,6 +778,11 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
         <button v-else-if="pending.kind === 'settlement'" type="button" class="btn-cancel" :disabled="actionsBusy" @click="openSettlement">Переглянути запит</button>
         <button v-else type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryFinanceOperation">Повторити скасування {{ calculationLabel(pending.id) }}</button>
       </div>
+      <div v-if="sectionError('overview')" class="finance-notice" role="status">
+        <span>{{ overview ? 'Не вдалося оновити баланси. Показано збережені дані.' : 'Не вдалося завантажити баланси.' }} {{ sectionError('overview') }}</span>
+        <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Повторити читання</button>
+      </div>
+      <p v-else-if="financeUnavailable && overview" class="entries-empty">Показано останні завантажені баланси.</p>
       <div v-if="overview" class="overview-grid">
         <div class="overview-item">
           <span class="ov-label">Внесено в банк</span>
@@ -671,9 +805,13 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
       </div>
 
       <div class="budget-actions">
-        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || actionsBusy" @click="openAddContribution">➕ Внести кошти</button>
-        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || actionsBusy" @click="openAddExpense">🧾 Додати витрату</button>
-        <button class="budget-action-btn" :disabled="actionsBusy" @click="openSettlement">🧮 Розрахунки</button>
+        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || blockedCreate('contributions')" @click="openAddContribution">➕ Внести кошти</button>
+        <button v-if="!isArchived" class="budget-action-btn" :disabled="crudDisabled || blockedCreate('expenses')" @click="openAddExpense">🧾 Додати витрату</button>
+        <button class="budget-action-btn" :disabled="actionsBusy" @click="openSettlement">🧮 Взаєморозрахунки</button>
+      </div>
+      <div v-if="sectionError('settlement') && !showSettlementModal" class="finance-notice" role="status">
+        <span>{{ settlement ? 'Не вдалося оновити взаєморозрахунки. Збережено попередні дані.' : 'Не вдалося завантажити взаєморозрахунки.' }} {{ sectionError('settlement') }}</span>
+        <button type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Повторити читання</button>
       </div>
 
       <div v-if="overview?.participants?.length" class="balances-card">
@@ -702,7 +840,12 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
         </section>
       </div>
 
-      <div class="entries">
+      <div v-if="sectionError('records')" class="finance-notice" role="status">
+        <span>{{ recordsLoaded ? 'Не вдалося оновити внески та витрати. Показано збережений список.' : 'Не вдалося завантажити внески та витрати.' }} {{ sectionError('records') }}</span>
+        <button v-if="!reviewNeeded.length" type="button" class="btn-cancel" :disabled="actionsBusy" @click="retryBudgetUpdate">Повторити читання</button>
+      </div>
+      <p v-else-if="financeReadErrors.records && recordsLoaded" class="entries-empty">Показано останній завантажений список внесків і витрат.</p>
+      <div v-if="recordsLoaded" class="entries">
         <section class="entries-section">
           <h4>Внески в банк</h4>
           <p v-if="contributions.length === 0" class="entries-empty">Поки що немає внесків.</p>
@@ -760,7 +903,7 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
           </ul>
         </section>
 
-        <button v-if="hasMore" class="load-more" :disabled="actionsBusy" @click="loadMore">
+        <button v-if="hasMore" class="load-more" :disabled="actionsBusy || !!financeReadErrors.records" @click="loadMore">
           {{ isLoadingMore ? 'Завантаження...' : `Показати ще (${total - contributions.length - expenses.length})` }}
         </button>
       </div>
@@ -772,9 +915,13 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
         :owner-id="ownerId"
         :current-user-id="currentUserId"
         :loading="isRefreshingFinance"
+        :loaded="historyLoaded"
         :unavailable="historyUnavailable"
-        :disabled="actionsBusy || !!pending"
+        :read-error="sectionError('history')"
+        :refresh-disabled="actionsBusy"
+        :disabled="actionsBusy || !!pending || !!memberSyncError"
         @reverse="reverseTransaction"
+        @refresh="retryBudgetUpdate"
       />
 
       <!-- модалка внеску -->
@@ -784,7 +931,9 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
           <form @submit.prevent="submitContribution">
             <label class="field">
               <span>Сума, ₴</span>
-              <input v-model="contributionAmount" type="number" step="0.01" min="0.01" placeholder="0.00" required />
+              <input v-model="contributionAmount" type="text" inputmode="decimal" placeholder="0.00" required
+                :aria-invalid="!!contributionMoney.error" aria-describedby="contribution-amount-error" />
+              <span id="contribution-amount-error" v-if="contributionMoney.error" role="status">{{ contributionMoney.error }}</span>
             </label>
             <label class="field">
               <span>Примітка (необов'язково)</span>
@@ -794,7 +943,7 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
               <button type="button" class="btn-cancel" :disabled="isSavingContribution" @click="closeContributionModal">
                 Скасувати
               </button>
-              <button type="submit" class="btn-save" :disabled="!canSubmitContribution || crudDisabled || actionsBusy || (contributionModal.record && !canChangeContribution(contributionModal.record))">
+              <button type="submit" class="btn-save" :disabled="!contributionMoney.amount || crudDisabled || actionsBusy || (contributionModal.record && !canChangeContribution(contributionModal.record))">
                 {{ isSavingContribution ? 'Збереження...' : 'Зберегти' }}
               </button>
             </div>
@@ -810,8 +959,8 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
         :expense="editingExpense"
         :is-saving="isSavingExpense"
         :is-syncing="isSyncingMembers"
-        :update-error="updateError"
-        :notice="financeNotice"
+        :read-errors="expenseReadErrors"
+        :notice="noticeScope === 'records' ? financeNotice : ''"
         :sync-blocked="!!memberSyncError || financeUnavailable"
         :update-busy="actionsBusy"
         :save-blocked="crudDisabled || expenseEditBlocked"
@@ -829,9 +978,11 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
         :owner-id="ownerId"
         :loading="isRefreshingFinance"
         :disabled="actionsBusy"
-        :message="[financeNotice, updateError].filter(Boolean).join(' ')"
+        :message="noticeScope === 'settlement' ? financeNotice : ''"
+        :read-errors="settlementReadErrors"
+        :unavailable="!!financeReadErrors.settlement"
         :pending="pendingDetails"
-        :blocked="!!pending"
+        :blocked="!!pending || settlementBlocked"
         :retry-unavailable="retryUnavailable"
         @close="showSettlementModal = false"
         @confirm="confirmSettlement"
@@ -1143,8 +1294,7 @@ onUnmounted(() => window.removeEventListener('focus', onBudgetFocus))
 .field > span {
   font-weight: bold;
 }
-.field input[type="text"],
-.field input[type="number"] {
+.field input[type="text"] {
   padding: 8px;
   border: 1px solid #ccc;
   border-radius: 5px;

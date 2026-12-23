@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
-import { formatMoney, toDecimalString } from '../utils/money'
+import { decimalToCents, formatMoney, validateRecordAmount } from '../utils/money'
 import UserAvatar from '../components/UserAvatar.vue'
 
 const props = defineProps({
@@ -9,7 +9,7 @@ const props = defineProps({
   expense: { type: Object, default: null },
   isSaving: { type: Boolean, default: false },
   isSyncing: Boolean,
-  updateError: { type: String, default: '' },
+  readErrors: { type: Array, default: () => [] },
   notice: { type: String, default: '' },
   syncBlocked: Boolean,
   updateBusy: Boolean,
@@ -31,7 +31,7 @@ function buildRows(expense) {
   const preset = new Map()
   if (expense) {
     for (const s of expense.shares || []) {
-      if (s.user) preset.set(s.user.id, Number(s.amount))
+      if (s.user) preset.set(s.user.id, String(s.amount))
     }
   }
   rows.value = props.members.map(m => ({
@@ -39,7 +39,7 @@ function buildRows(expense) {
     username: m.username,
     avatar_color: m.avatar_color,
     checked: expense ? preset.has(m.id) : true,
-    amount: toDecimalString(preset.get(m.id) ?? 0)
+    amount: preset.get(m.id) ?? '0.00'
   }))
 }
 
@@ -82,36 +82,36 @@ watch(() => props.members, (members) => {
   }
 })
 
-const amountNum = computed(() => {
-  const n = Number(amount.value)
-  return Number.isFinite(n) && n > 0 ? n : 0
-})
-
+const expenseMoney = computed(() => validateRecordAmount(amount.value))
 const checkedRows = computed(() => rows.value.filter(r => r.checked))
-
-const sharesSum = computed(() =>
-  checkedRows.value.reduce((sum, r) => sum + (Number(r.amount) || 0), 0)
+const checkedShares = computed(() =>
+  checkedRows.value.map(row => ({ row, money: validateRecordAmount(row.amount) }))
 )
-
-const remainder = computed(() => Number((sharesSum.value - amountNum.value).toFixed(2)))
+const shareError = computed(() => {
+  if (!checkedShares.value.length) return 'Оберіть хоча б одного учасника розподілу.'
+  const invalid = checkedShares.value.find(({ money }) => money.error)
+  return invalid ? `Частка (${invalid.row.username}): ${invalid.money.error}` : ''
+})
+const payloadShares = computed(() => shareError.value ? [] : checkedShares.value.map(({ row, money }) => ({
+  user_id: row.user_id, amount: money.amount,
+})))
+const sharesSum = computed(() => payloadShares.value.reduce((sum, share) => sum + decimalToCents(share.amount), 0n))
+const remainder = computed(() => expenseMoney.value.amount && !shareError.value
+  ? sharesSum.value - decimalToCents(expenseMoney.value.amount)
+  : null)
 
 const canSave = computed(() => {
   const validName = name.value.trim().length >= 2
-  const validAmount = amountNum.value > 0
-  const validShares =
-    checkedRows.value.length > 0 &&
-    checkedRows.value.every(r => Number(r.amount) > 0) &&
-    Math.abs(remainder.value) < 0.005
   const validPayer = paidFromPool.value || props.members.some(member => member.id === paidByUserId.value)
-  return validName && validAmount && validShares && validPayer &&
+  return validName && remainder.value === 0n && validPayer &&
     checkedRows.value.every(row => props.members.some(member => member.id === row.user_id))
 })
 
 // Порівну: залишок від ділення додаємо першим учасникам, щоб сума часток точно сходилася.
 const splitEqually = () => {
   const checked = checkedRows.value
-  const totalCents = Math.round(amountNum.value * 100)
-  if (!checked.length || totalCents <= 0) return
+  if (!checked.length || !expenseMoney.value.amount) return
+  const totalCents = Number(decimalToCents(expenseMoney.value.amount))
   const count = checked.length
   const base = Math.floor(totalCents / count)
   const extra = totalCents - base * count
@@ -124,9 +124,9 @@ const submit = () => {
   if (!canSave.value || props.isSaving || props.isSyncing || props.syncBlocked || props.saveBlocked) return
   const payload = {
     name: name.value.trim(),
-    amount: toDecimalString(amountNum.value),
+    amount: expenseMoney.value.amount,
     paid_from_pool: paidFromPool.value,
-    shares: checkedRows.value.map(r => ({ user_id: r.user_id, amount: toDecimalString(r.amount) }))
+    shares: payloadShares.value
   }
   if (!paidFromPool.value) payload.paid_by_user_id = Number(paidByUserId.value)
   payload.note = note.value.trim() || null
@@ -139,9 +139,9 @@ const submit = () => {
     <div class="expense-modal">
       <h3>{{ expense ? 'Редагувати витрату' : 'Додати витрату' }}</h3>
       <p v-if="isSyncing" role="status">Оновлюємо склад учасників…</p>
-      <div v-if="updateError || notice">
+      <div v-if="readErrors.length || notice">
         <p v-if="notice" role="status">{{ notice }}</p>
-        <p v-if="updateError" role="alert">{{ updateError }}</p>
+        <ul v-if="readErrors.length" role="alert"><li v-for="message in readErrors" :key="message">{{ message }}</li></ul>
         <button type="button" class="btn-cancel" :disabled="updateBusy" @click="emit('refresh-data')">Оновити дані</button>
       </div>
       <p v-if="editBlocked" role="alert">Зберегти зміни цієї витрати більше не можна. Чернетку збережено до закриття форми.</p>
@@ -156,7 +156,9 @@ const submit = () => {
 
         <label class="field">
           <span>Сума, ₴</span>
-          <input v-model="amount" type="number" step="0.01" min="0" placeholder="0.00" required />
+          <input v-model="amount" type="text" inputmode="decimal" placeholder="0.00" required
+            :aria-invalid="!!expenseMoney.error" aria-describedby="expense-amount-error" />
+          <span id="expense-amount-error" v-if="expenseMoney.error" role="status">{{ expenseMoney.error }}</span>
         </label>
 
         <div class="field">
@@ -191,23 +193,24 @@ const submit = () => {
                 <span>{{ row.username }}</span>
               </label>
               <input
-                v-model.number="row.amount"
-                type="number"
-                step="0.01"
-                min="0"
+                v-model="row.amount"
+                type="text"
+                inputmode="decimal"
+                :aria-label="`Частка: ${row.username}`"
                 :disabled="!row.checked"
                 class="share-amount"
               />
             </li>
           </ul>
 
-          <div class="sum-row" :class="{ bad: Math.abs(remainder) >= 0.005 }">
-            <span>Сума часток: {{ formatMoney(sharesSum) }}</span>
-            <span v-if="Math.abs(remainder) >= 0.005" class="sum-diff">
-              <template v-if="remainder < 0">не вистачає {{ formatMoney(-remainder) }}</template>
-              <template v-else>перевищує на {{ formatMoney(remainder) }}</template>
+          <p v-if="shareError" class="sum-diff" role="status">{{ shareError }}</p>
+          <div v-else class="sum-row" :class="{ bad: remainder !== 0n }">
+            <span>Сума часток: {{ formatMoney(Number(sharesSum) / 100) }}</span>
+            <span v-if="remainder !== null && remainder !== 0n" class="sum-diff" role="status">
+              <template v-if="remainder < 0n">не вистачає {{ formatMoney(Number(-remainder) / 100) }}</template>
+              <template v-else>перевищує на {{ formatMoney(Number(remainder) / 100) }}</template>
             </span>
-            <span v-else class="sum-ok">✓ сходиться</span>
+            <span v-else-if="remainder === 0n" class="sum-ok">✓ сходиться</span>
           </div>
         </div>
 
@@ -271,7 +274,6 @@ const submit = () => {
   font-weight: bold;
 }
 .field input[type="text"],
-.field input[type="number"],
 .field select {
   padding: 8px;
   border: 1px solid #ccc;

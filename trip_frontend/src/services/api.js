@@ -128,7 +128,7 @@ function parseJson(body) {
 //    де 401 означає просто невірні дані, напр. на /login);
 //  - помилки бекенду перетворює в зручний Error з текстом з detail.
 async function request(endpoint, {
-  method = 'GET', body, headers = {}, form = false, public: isPublic = false, signal, allowEmpty = false, validate,
+  method = 'GET', body, headers = {}, form = false, public: isPublic = false, signal, allowEmpty = false, validate, onUnauthorized,
 } = {}) {
   const session = auth.captureSession()
   const token = isPublic ? '' : session.token
@@ -166,7 +166,13 @@ async function request(endpoint, {
   }
   const { data, kind } = parseJson(responseBody)
   if (res.status === 401 && !isPublic) {
-    if (token && session.isCurrent()) handleUnauthorized()
+    if (token && session.isCurrent()) {
+      try {
+        onUnauthorized?.()
+      } finally {
+        handleUnauthorized()
+      }
+    }
     throw responseError(res, 'Сесія закінчилась. Будь ласка, увійдіть знову.')
   }
 

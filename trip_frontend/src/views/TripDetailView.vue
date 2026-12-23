@@ -62,6 +62,7 @@ const captureTripRead = (context) => {
   return () => context.isCurrent() && version === tripReadVersion
 }
 const captureChildTrip = id => captureTrip(id).isCurrent
+const captureChildTripRead = id => captureTripRead(captureTrip(id))
 
 // Поточного користувача беремо з /users/me як числовий id — усі перевірки прав
 // робимо за id (не за username), щоб зміна логіна не ламала кнопки.
@@ -937,6 +938,7 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
           :key="`${tripId}:${currentUserId}`"
           :trip-id="Number(tripId)"
           :capture-trip="captureChildTrip"
+          :capture-trip-read="captureChildTripRead"
           :members="members"
           :current-user-id="currentUserId"
           :owner-id="trip.owner?.id"

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { formatMoney, settlementAmount } from '../utils/money'
+import { formatMoney, MAX_RECORD_AMOUNT, settlementAmount } from '../utils/money'
 import UserAvatar from '../components/UserAvatar.vue'
 import { deletedAccountLabel, isDeletedUsername } from '../utils/userDisplay'
 
@@ -9,6 +9,8 @@ const props = defineProps({
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, default: null },
   loading: Boolean,
+  unavailable: Boolean,
+  readErrors: { type: Array, default: () => [] },
   disabled: Boolean,
   blocked: Boolean,
   retryUnavailable: Boolean,
@@ -82,7 +84,9 @@ function submit() {
         </template>
       </div>
       <p v-if="message" class="notice" role="status">{{ message }}</p>
-      <p v-if="loading" class="settlement-empty" role="status">Оновлення розрахунків…</p>
+      <ul v-if="readErrors.length" class="notice" role="alert"><li v-for="error in readErrors" :key="error">{{ error }}</li></ul>
+      <p v-if="loading" class="settlement-empty" role="status">{{ settlement ? 'Оновлення розрахунків…' : 'Завантаження розрахунків…' }}</p>
+      <p v-else-if="unavailable" class="settlement-empty">{{ settlement ? 'Показано останні завантажені взаєморозрахунки.' : 'Взаєморозрахунки недоступні.' }}</p>
       <p v-else-if="settlement && !groups.length" class="settlement-empty">Немає рекомендованих розрахунків.</p>
 
       <section v-for="group in groups" :key="group.title" class="settlement-section">
@@ -111,7 +115,7 @@ function submit() {
                 Сума, ₴
                 <input v-model="amount" type="text" inputmode="decimal" autocomplete="off" :disabled="disabled" />
               </label>
-              <span v-if="!validAmount" class="hint">Введіть суму від 0,01 до {{ formatMoney(row.amount) }}, до двох знаків після коми.</span>
+              <span v-if="!validAmount" class="hint">Введіть суму від 0,01 до {{ formatMoney(Math.min(row.amount, MAX_RECORD_AMOUNT)) }} без дробових копійок.</span>
               <button type="submit" class="btn-save" :disabled="disabled || !validAmount">Підтвердити розрахунок</button>
               <button type="button" class="btn-cancel" :disabled="disabled" @click="selected = null">Назад</button>
             </form>

@@ -9,11 +9,14 @@ const props = defineProps({
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, default: null },
   loading: Boolean,
+  loaded: Boolean,
   unavailable: Boolean,
+  readError: { type: String, default: '' },
+  refreshDisabled: Boolean,
   disabled: Boolean,
 })
 
-const emit = defineEmits(['reverse'])
+const emit = defineEmits(['reverse', 'refresh'])
 const PAGE_SIZE = 8
 const visibleLimit = ref(PAGE_SIZE)
 const visibleTransactions = computed(() => props.transactions.slice(0, visibleLimit.value))
@@ -38,10 +41,14 @@ function canReverse(tx) {
 <template>
   <section class="transactions">
     <h4>Фінансова історія</h4>
-    <p v-if="loading && !transactions.length" class="meta">Завантаження історії…</p>
-    <p v-else-if="unavailable && !transactions.length" class="meta">Не вдалося завантажити історію.</p>
-    <p v-else-if="!transactions.length" class="meta">Поки що немає розрахунків.</p>
-    <ul v-else class="transaction-list">
+    <p v-if="loading && !loaded" class="meta">Завантаження історії…</p>
+    <div v-else-if="readError" class="meta" role="status">
+      <p>{{ loaded ? 'Показано останню завантажену фінансову історію.' : 'Фінансова історія недоступна.' }} {{ readError }}</p>
+      <button type="button" :disabled="refreshDisabled" @click="emit('refresh')">Повторити читання</button>
+    </div>
+    <p v-else-if="unavailable && loaded" class="meta">Показано останню завантажену фінансову історію.</p>
+    <p v-else-if="loaded && !transactions.length" class="meta">Поки що немає розрахунків.</p>
+    <ul v-if="transactions.length" class="transaction-list">
       <li v-for="tx in visibleTransactions" :key="tx.id" class="transaction-row">
         <div class="transaction-main">
           <div class="transaction-title">

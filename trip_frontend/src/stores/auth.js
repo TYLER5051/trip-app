@@ -8,6 +8,7 @@ const revision = ref(0)
 const isLoggedIn = computed(() => !!accessToken.value)
 let canSyncStorage = true
 let sessionId = ''
+const pendingRecovery = new Map()
 
 function withStorage(operation) {
   try {
@@ -17,12 +18,30 @@ function withStorage(operation) {
   }
 }
 
-function clearSessionCache() {
+function preserveFinancePending(key, raw) {
+  pendingRecovery.set(key, raw)
+  try {
+    if (sessionStorage.getItem(key) === raw) {
+      const operation = JSON.parse(raw)
+      if (!operation.recoverAfter401) sessionStorage.setItem(key, JSON.stringify({ recoverAfter401: true, operation }))
+    }
+    pendingRecovery.delete(key)
+  } catch {
+    return
+  }
+}
+
+function clearSessionCache(deletedUserId) {
   try {
     const storage = window.sessionStorage
     for (let i = storage.length - 1; i >= 0; i--) {
       const key = storage.key(i)
-      if (key?.startsWith('trip-finance:')) storage.removeItem(key)
+      if (!key?.startsWith('trip-finance:')) continue
+      const deleted = Number.isSafeInteger(deletedUserId) && key.endsWith(`:${deletedUserId}`)
+      const stored = deleted ? null : storage.getItem(key)
+      if (!deleted && (stored === pendingRecovery.get(key) || stored?.startsWith('{"recoverAfter401":true,"operation":'))) continue
+      storage.removeItem(key)
+      pendingRecovery.delete(key)
     }
   } catch {
     return
@@ -83,7 +102,8 @@ function setSession(token, name, { rotate = false } = {}) {
   })) canSyncStorage = true
 }
 
-function clearSession() {
+function clearSession({ deletedUserId } = {}) {
+  if (deletedUserId != null) clearSessionCache(deletedUserId)
   sessionId = ''
   if (!accessToken.value) revision.value++
   updateSession('', '')
@@ -106,5 +126,6 @@ export default {
   setSession,
   setUsername,
   clearSession,
+  preserveFinancePending,
   captureSession,
 }
