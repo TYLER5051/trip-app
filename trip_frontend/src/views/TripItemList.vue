@@ -1,40 +1,36 @@
 <script setup>
-import { ref, nextTick, computed } from 'vue'
+import { ref, nextTick, computed, watch } from 'vue'
 import UserAvatar from '../components/UserAvatar.vue'
+import { parseItemQuantity } from '../utils/itemQuantity'
 import { displayUser } from '../utils/userDisplay'
 
 const props = defineProps({
-  groupedItems: { type: Object, required: true },
+  groupedItems: { type: Map, required: true },
+  isSearching: { type: Boolean, default: false },
   categories: { type: Array, required: true },
   currentUserId: { type: Number, required: true },
   ownerId: { type: Number, required: false, default: null },
   isArchived: { type: Boolean, required: false, default: false },
-  pendingItemId: { type: Number, required: false, default: null }
+  isItemBusy: { type: Function, required: true },
+  isCategoryBusy: { type: Function, required: true },
+  isCategoryBeingRemoved: { type: Function, required: true },
+  isFormWriteBlocked: { type: Function, required: true },
 })
 
 const emit = defineEmits(['toggle', 'delete', 'rename', 'update-quantity', 'unmark-critical', 'rename-category', 'delete-category', 'unassign-other', 'update-my-quantity', 'move-item'])
 
-// доки триває запит assign/unassign — блокуємо повторний клік по чекбоксу,
-// щоб подвійне натискання не створило дві паралельні зміни призначення.
-const busyItemId = ref(null)
-
 const handleToggle = (item) => {
-  if (busyItemId.value !== null || props.pendingItemId !== null) return
-  busyItemId.value = item.id
-  emit('toggle', item)
-  busyItemId.value = null
+  if (!props.isItemBusy(item)) emit('toggle', item)
 }
 
-const hasPendingRequest = computed(() => busyItemId.value !== null || props.pendingItemId !== null)
-
 const handleChangeMyQuantity = (item, delta) => {
-  if (busyItemId.value !== null || props.pendingItemId !== null) return
+  if (props.isItemBusy(item)) return
   const next = (myAssignment(item)?.quantity || 0) + delta
   emit('update-my-quantity', { itemId: item.id, quantity: next })
 }
 
 const handleUnassignOther = (item, user) => {
-  if (busyItemId.value !== null || props.pendingItemId !== null) return
+  if (props.isItemBusy(item)) return
   emit('unassign-other', { item, user })
 }
 
@@ -42,6 +38,7 @@ const handleUnassignOther = (item, user) => {
 const editingId = ref(null)
 const draftName = ref('')
 const renameInput = ref(null)
+const quantityDrafts = ref(new Map())
 
 // Стан редагування назви категорії
 const editingCategoryId = ref(null)
@@ -77,19 +74,23 @@ const showOnlyFree = ref(false)
 const showMyItems = ref(false)
 const sortByStatus = ref('free-first')
 const showOnlyCritical = ref(false)
-const selectedCategory = ref('')
+const selectedCategoryId = ref('')
+
+watch(() => props.categories, categories => {
+  const id = selectedCategoryId.value
+  if (id !== '' && id !== null && !categories.some(cat => cat.id === id)) {
+    selectedCategoryId.value = ''
+  }
+})
 
 // Відфільтровані/відсортовані речі (в межах кожної категорії) — лише клієнтська фільтрація, без запитів до API.
 const filteredGroups = computed(() => {
-  const result = {}
-  const filtersActive = showOnlyFree.value || showMyItems.value || showOnlyCritical.value || !!selectedCategory.value
+  const result = []
+  const filtersActive = props.isSearching || showOnlyFree.value || showMyItems.value || showOnlyCritical.value || selectedCategoryId.value !== ''
 
-  Object.entries(props.groupedItems).forEach(([categoryName, items]) => {
-    let list = items
-
-    if (selectedCategory.value && selectedCategory.value !== categoryName) {
-      list = []
-    }
+  props.groupedItems.forEach(group => {
+    if (selectedCategoryId.value !== '' && selectedCategoryId.value !== group.categoryId) return
+    let list = group.items
 
     if (showOnlyFree.value) {
       list = list.filter(item => !itemFull(item))
@@ -118,15 +119,12 @@ const filteredGroups = computed(() => {
     // Без фільтрів показуємо навіть порожні категорії (формат "0/0", їх можна видалити);
     // з фільтрами — лише категорії, в яких щось залишилось.
     if ((filtersActive && list.length) || !filtersActive) {
-      result[categoryName] = list
+      result.push({ ...group, visibleItems: list })
     }
   })
 
   return result
 })
-
-// Знайти об'єкт категорії за назвою групи (назви унікальні в межах поїздки)
-const catFor = (name) => props.categories.find(c => c.name === name)
 
 // Категорію (як і річ) може змінювати/видаляти лише її автор або організатор
 const canModifyCategory = (cat) => {
@@ -142,7 +140,7 @@ const startRename = async (item) => {
   draftName.value = item.name
   editingId.value = item.id
   await nextTick()
-  renameInput.value?.focus()
+  renameInput.value?.[0]?.focus()
 }
 
 const cancelRename = () => {
@@ -151,15 +149,25 @@ const cancelRename = () => {
 }
 
 const saveRename = (item) => {
+  if (!isEditing(item) || props.isItemBusy(item) || props.isFormWriteBlocked(`item:rename:${item.id}`)) return
   const trimmed = draftName.value.trim()
-  if (!trimmed) {
+  if (trimmed === item.name) {
     cancelRename()
     return
   }
-  if (trimmed !== item.name) {
-    emit('rename', { id: item.id, name: trimmed })
+  emit('rename', { id: item.id, name: trimmed }, () => {
+    if (isEditing(item)) cancelRename()
+  })
+}
+
+const saveQuantity = (item, quantity) => {
+  if (props.isItemBusy(item) || props.isFormWriteBlocked(`item:quantity:${item.id}`)) return
+  if (parseItemQuantity(quantity) === item.quantity) {
+    quantityDrafts.value.delete(item.id)
+    return
   }
-  cancelRename()
+  quantityDrafts.value.set(item.id, quantity)
+  emit('update-quantity', { id: item.id, quantity }, () => quantityDrafts.value.delete(item.id))
 }
 
 const isCategoryEditing = (cat) => editingCategoryId.value === cat.id
@@ -168,7 +176,7 @@ const startCategoryRename = async (cat) => {
   categoryDraftName.value = cat.name
   editingCategoryId.value = cat.id
   await nextTick()
-  categoryRenameInput.value?.focus()
+  categoryRenameInput.value?.[0]?.focus()
 }
 
 const cancelCategoryRename = () => {
@@ -177,15 +185,15 @@ const cancelCategoryRename = () => {
 }
 
 const saveCategoryRename = (cat) => {
+  if (!isCategoryEditing(cat) || props.isCategoryBusy(cat.id) || props.isFormWriteBlocked(`category:rename:${cat.id}`)) return
   const trimmed = categoryDraftName.value.trim()
-  if (!trimmed) {
+  if (trimmed === cat.name) {
     cancelCategoryRename()
     return
   }
-  if (trimmed !== cat.name) {
-    emit('rename-category', { id: cat.id, name: trimmed })
-  }
-  cancelCategoryRename()
+  emit('rename-category', { id: cat.id, name: trimmed }, () => {
+    if (isCategoryEditing(cat)) cancelCategoryRename()
+  })
 }
 
 const getCategoryProgress = (items = []) => {
@@ -199,10 +207,7 @@ const getCategoryProgress = (items = []) => {
 const draggingId = ref(null)
 const dragOverGroup = ref('')
 
-const findItemById = (id) =>
-  Object.values(props.groupedItems).flat().find(i => i.id === id)
-
-const canDragItem = (item) => canModifyItem(item) && !isEditing(item)
+const canDragItem = (item) => canModifyItem(item) && !isEditing(item) && !props.isItemBusy(item)
 
 const onDragStart = (item, event) => {
   if (!canDragItem(item)) {
@@ -219,14 +224,20 @@ const onDragEnd = () => {
   dragOverGroup.value = ''
 }
 
-const isDropTargetActive = (categoryName) =>
-  dragOverGroup.value === categoryName && draggingId.value !== null
+const isDropTargetActive = (categoryId) =>
+  dragOverGroup.value === categoryId && draggingId.value !== null
 
-const onDropOnCategory = (categoryName) => {
-  const item = findItemById(draggingId.value)
-  const targetId = catFor(categoryName) ? catFor(categoryName).id : null
-  if (item && targetId !== item.category_id) {
-    emit('move-item', { itemId: item.id, categoryId: targetId })
+const onDropOnCategory = (categoryId) => {
+  if (draggingId.value !== null) {
+    for (const { items } of props.groupedItems.values()) {
+      const item = items.find(i => i.id === draggingId.value)
+      if (!item) continue
+      if (canDragItem(item) && !props.isCategoryBeingRemoved(categoryId) && categoryId !== item.category_id &&
+        (categoryId === null || props.groupedItems.get(categoryId)?.category)) {
+        emit('move-item', { itemId: item.id, categoryId })
+      }
+      break
+    }
   }
   onDragEnd()
 }
@@ -237,12 +248,7 @@ const onDropOnCategory = (categoryName) => {
     <h3>Список речей</h3>
     <div v-if="!isArchived" class="drag-hint">💡 Перетягніть річ у іншу категорію, щоб перемістити її (може організатор або автор речі).</div>
 
-    <!-- Якщо немає жодної категорії в згрупованих речах, значить список порожній -->
-    <div v-if="Object.keys(groupedItems).length === 0" class="empty">
-      У цій поїздці поки немає жодної речі.
-    </div>
-
-    <div v-else>
+    <div v-if="groupedItems.size > 0">
       <div class="item-filters">
         <label class="filter-check">
           <input type="checkbox" v-model="showOnlyFree" />
@@ -264,69 +270,75 @@ const onDropOnCategory = (categoryName) => {
           </select>
         </label>
         <label class="filter-sort">
-          <select v-model="selectedCategory" class="filter-select">
+          <select v-model="selectedCategoryId" class="filter-select">
             <option value="">Всі категорії</option>
-            <option v-for="cat in categories" :key="cat.id" :value="cat.name">{{ cat.name }}</option>
+            <option v-for="cat in categories" :key="cat.id" :value="cat.id">{{ cat.name }}</option>
+            <option v-if="groupedItems.has(null) || selectedCategoryId === null" :value="null">Без категорії</option>
           </select>
         </label>
       </div>
 
-      <div v-if="Object.keys(filteredGroups).length === 0" class="empty">
+      <div v-if="filteredGroups.length === 0" class="empty">
         За вашими фільтрами нічого не знайдено.
       </div>
 
       <div
-        v-for="(items, categoryName) in filteredGroups"
-        :key="categoryName"
+        v-for="{ categoryId, category, name, items, visibleItems } in filteredGroups"
+        :key="categoryId ?? 'uncategorized'"
         class="category-group"
-        :class="{ 'drag-over': isDropTargetActive(categoryName) }"
-        @dragover.prevent="dragOverGroup = categoryName"
-        @dragleave="dragOverGroup === categoryName && (dragOverGroup = '')"
-        @drop.prevent="onDropOnCategory(categoryName)"
+        :class="{ 'drag-over': isDropTargetActive(categoryId) }"
+        @dragover.prevent="dragOverGroup = categoryId"
+        @dragleave="dragOverGroup === categoryId && (dragOverGroup = '')"
+        @drop.prevent="onDropOnCategory(categoryId)"
       >
         <div class="category-header">
-          <h3 class="category-title">{{ categoryName }}: {{ getCategoryProgress(props.groupedItems[categoryName] || []) }}</h3>
-          <div v-if="catFor(categoryName)" class="category-actions">
-            <template v-if="isCategoryEditing(catFor(categoryName))">
+          <h3 class="category-title">{{ name }}: {{ getCategoryProgress(items) }}</h3>
+          <div v-if="category" class="category-actions">
+            <template v-if="isCategoryEditing(category)">
               <input
                 ref="categoryRenameInput"
                 v-model="categoryDraftName"
                 type="text"
                 class="rename-input"
+                :disabled="isCategoryBusy(category.id)"
                 placeholder="Нова назва..."
-                @keyup.enter="saveCategoryRename(catFor(categoryName))"
+                @keyup.enter="saveCategoryRename(category)"
                 @keyup.esc="cancelCategoryRename"
               />
               <button
                 class="cat-action save"
                 title="Зберегти"
-                @click="saveCategoryRename(catFor(categoryName))"
+                :disabled="isCategoryBusy(category.id) || isFormWriteBlocked(`category:rename:${category.id}`)"
+                @click="saveCategoryRename(category)"
               >✓</button>
               <button
                 class="cat-action cancel"
                 title="Скасувати"
+                :disabled="isCategoryBusy(category.id)"
                 @click="cancelCategoryRename"
               >✕</button>
             </template>
             <template v-else>
               <button
-                v-if="canModifyCategory(catFor(categoryName))"
+                v-if="canModifyCategory(category)"
                 class="cat-action"
                 title="Перейменувати категорію"
-                @click="startCategoryRename(catFor(categoryName))"
+                :disabled="isCategoryBusy(category.id)"
+                @click="startCategoryRename(category)"
               >✏️</button>
               <button
-                v-if="canModifyCategory(catFor(categoryName))"
+                v-if="canModifyCategory(category)"
                 class="cat-action"
                 title="Видалити категорію"
-                @click="emit('delete-category', catFor(categoryName))"
+                :disabled="isCategoryBusy(category.id)"
+                @click="emit('delete-category', category)"
               >❌</button>
             </template>
           </div>
         </div>
         <ul class="items-list">
           <li
-            v-for="item in items"
+            v-for="item in visibleItems"
             :key="item.id"
             class="item-row"
             :class="{ draggable: canDragItem(item), dragging: draggingId === item.id }"
@@ -343,7 +355,7 @@ const onDropOnCategory = (categoryName) => {
                   v-if="!isArchived && assignedByMe(item)"
                   type="checkbox"
                   checked
-                  :disabled="hasPendingRequest"
+                  :disabled="isItemBusy(item)"
                   @click.prevent="handleToggle(item)"
                   title="Зняти свою позначку"
                 />
@@ -351,7 +363,7 @@ const onDropOnCategory = (categoryName) => {
                 <input
                   v-else-if="!isArchived && !itemFull(item)"
                   type="checkbox"
-                  :disabled="hasPendingRequest"
+                  :disabled="isItemBusy(item)"
                   @click.prevent="handleToggle(item)"
                   title="Взяти річ"
                 />
@@ -359,13 +371,13 @@ const onDropOnCategory = (categoryName) => {
                 <span v-if="!isArchived && assignedByMe(item)" class="qty-stepper" title="Моя кількість">
                   <button
                     class="stepper-btn"
-                    :disabled="hasPendingRequest"
+                    :disabled="isItemBusy(item)"
                     @click="handleChangeMyQuantity(item, -1)"
                   >−</button>
                   <span class="stepper-value">{{ myAssignment(item).quantity }}</span>
                   <button
                     class="stepper-btn"
-                    :disabled="itemFull(item) || hasPendingRequest"
+                    :disabled="itemFull(item) || isItemBusy(item)"
                     @click="handleChangeMyQuantity(item, +1)"
                   >+</button>
                 </span>
@@ -380,6 +392,7 @@ const onDropOnCategory = (categoryName) => {
                   v-if="item.is_critical && canModifyItem(item)"
                   class="critical-badge clickable"
                   title="Зняти мітку «Важлива» (після цього можна видалити)"
+                  :disabled="isItemBusy(item)"
                   @click="emit('unmark-critical', item)"
                 >⭐</button>
                 <span v-else-if="item.is_critical" class="critical-badge" title="Важлива річ">⭐</span>
@@ -393,7 +406,7 @@ const onDropOnCategory = (categoryName) => {
                   v-for="a in otherAssignments(item)"
                   :key="a.user.id"
                   class="unassign-inline-btn"
-                  :disabled="hasPendingRequest"
+                  :disabled="isItemBusy(item)"
                   :title="`Зняти річ із ${displayUser(a.user)}`"
                   @click="handleUnassignOther(item, a.user)"
                 >Зняти: {{ displayUser(a.user) }}</button>
@@ -430,6 +443,7 @@ const onDropOnCategory = (categoryName) => {
                   v-model="draftName"
                   type="text"
                   class="rename-input"
+                  :disabled="isItemBusy(item)"
                   placeholder="Нова назва..."
                   @keyup.enter="saveRename(item)"
                   @keyup.esc="cancelRename"
@@ -437,11 +451,13 @@ const onDropOnCategory = (categoryName) => {
                 <button
                   class="rename-action save"
                   title="Зберегти"
+                  :disabled="isItemBusy(item) || isFormWriteBlocked(`item:rename:${item.id}`)"
                   @click="saveRename(item)"
                 >✓</button>
                 <button
                   class="rename-action cancel"
                   title="Скасувати"
+                  :disabled="isItemBusy(item)"
                   @click="cancelRename"
                 >✕</button>
               </div>
@@ -449,15 +465,19 @@ const onDropOnCategory = (categoryName) => {
                 v-else
                 class="rename-action"
                 title="Перейменувати"
+                :disabled="isItemBusy(item)"
                 @click="startRename(item)"
               >✏️</button>
               <input
                 type="number"
                 min="1"
+                max="1000"
                 class="qty-edit"
-                :value="item.quantity"
+                :value="quantityDrafts.get(item.id) ?? item.quantity"
                 title="Змінити кількість (шт)"
-                @change="emit('update-quantity', { id: item.id, quantity: $event.target.value })"
+                :disabled="isItemBusy(item) || isFormWriteBlocked(`item:quantity:${item.id}`)"
+                @change="saveQuantity(item, $event.target.value)"
+                @keydown.enter.prevent="saveQuantity(item, $event.target.value)"
               />
             </div>
 
@@ -467,7 +487,7 @@ const onDropOnCategory = (categoryName) => {
               @click="emit('delete', item.id)"
               class="delete-item-btn"
               :title="item.is_critical ? 'Важливу річ не можна видалити. Спочатку зніміть мітку «Важлива».' : 'Видалити річ'"
-              :disabled="item.is_critical"
+              :disabled="item.is_critical || isItemBusy(item)"
             >
               ❌
             </button>

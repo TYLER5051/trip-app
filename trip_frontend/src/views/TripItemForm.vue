@@ -1,13 +1,16 @@
 <script setup>
 import { ref, watch, nextTick } from 'vue'
+import { itemQuantityError, parseItemQuantity } from '../utils/itemQuantity'
 
 const props = defineProps({
   categories: { type: Array, required: true },
+  canAddToCategory: { type: Function, required: true },
   isAddingItem: { type: Boolean, default: false },
   isCreatingCategory: { type: Boolean, default: false }
 })
 
 const emit = defineEmits(['add-item', 'create-category'])
+const createdCategoryId = defineModel('createdCategoryId', { type: Number, default: null })
 
 
 const newItemName = ref('')
@@ -18,50 +21,43 @@ const newItemNote = ref('')
 const newItemCritical = ref(false)
 const showCategoryForm = ref(false)
 const itemNameInput = ref(null)
-// Назва щойно створеної категорії, яку треба автоматично обрати у випадаючому списку
-const pendingNewCategory = ref('')
+const quantityError = ref('')
 
 
-watch(() => props.categories, (newCats) => {
-  if (!newCats) return
-
-  // 1) Щойно створену категорію — одразу вибираємо у списку
-  if (pendingNewCategory.value) {
-    const created = newCats.find(c => c.name === pendingNewCategory.value)
-    if (created) {
-      selectedCategoryId.value = created.id
-      pendingNewCategory.value = ''
-      // Фокус на назву речі, щоб одразу вводити, напр., "Сокира"
-      nextTick(() => itemNameInput.value?.focus())
-      return
-    }
-    // Категорія ще не з'явилась (fetch триває) — чекаємо наступного оновлення
+watch([() => props.categories, createdCategoryId], ([newCats, createdId]) => {
+  if (createdId !== null && newCats.some(c => c.id === createdId)) {
+    selectedCategoryId.value = createdId
+    createdCategoryId.value = null
+    nextTick(() => itemNameInput.value?.focus())
     return
   }
 
-  // 2) Якщо вибраної категорії вже немає в списку (напр., її видалили) —
-  //    повертаємось до першої, щоб у select не лишалась "мертва" категорія
-  if (newCats.length > 0 && !newCats.some(c => c.id === selectedCategoryId.value)) {
-    selectedCategoryId.value = newCats[0].id
+  if (!newCats.some(c => c.id === selectedCategoryId.value)) {
+    selectedCategoryId.value = newCats[0]?.id ?? ''
   }
 }, { immediate: true })
 
 const submitItem = () => {
-  if (props.isAddingItem || !newItemName.value.trim() || !selectedCategoryId.value) return
+  if (props.isAddingItem || !newItemName.value.trim() || !props.canAddToCategory(selectedCategoryId.value)) return
+  const quantity = parseItemQuantity(newItemQuantity.value)
+  if (quantity === null) {
+    quantityError.value = itemQuantityError
+    return
+  }
 
   const payload = {
     name: newItemName.value,
     categoryId: selectedCategoryId.value,
-    quantity: newItemQuantity.value || 1,
+    quantity,
     note: newItemNote.value.trim(),
     is_critical: newItemCritical.value
   }
-  emit('add-item', payload)
-
-  newItemName.value = ''
-  newItemQuantity.value = 1
-  newItemNote.value = ''
-  newItemCritical.value = false
+  emit('add-item', payload, () => {
+    newItemName.value = ''
+    newItemQuantity.value = 1
+    newItemNote.value = ''
+    newItemCritical.value = false
+  })
 }
 
 const submitCategory = () => {
@@ -69,18 +65,10 @@ const submitCategory = () => {
   const name = newCategoryName.value.trim()
   if (!name) return
 
-  // Позначаємо, яку категорію треба обрати після того, як вона з'явиться у списку
-  const exists = props.categories.some(c => c.name === name)
-  if (exists) {
-    const existing = props.categories.find(c => c.name === name)
-    selectedCategoryId.value = existing.id
-  } else {
-    pendingNewCategory.value = name
-  }
-
-  emit('create-category', name)
-  newCategoryName.value = ''
-  showCategoryForm.value = false
+  emit('create-category', name, () => {
+    newCategoryName.value = ''
+    showCategoryForm.value = false
+  })
 }
 </script>
 
@@ -88,9 +76,9 @@ const submitCategory = () => {
   <div class="add-item-card">
     <h3>Додати річ у список</h3>
 
-    <form @submit.prevent="submitItem" class="item-form">
-      <input ref="itemNameInput" type="text" v-model="newItemName" placeholder="Назва речі (напр., Намет)" required />
-      <select v-model="selectedCategoryId">
+    <form novalidate @submit.prevent="submitItem" class="item-form">
+      <input ref="itemNameInput" type="text" v-model="newItemName" :disabled="isAddingItem" placeholder="Назва речі (напр., Намет)" required />
+      <select v-model="selectedCategoryId" :disabled="isAddingItem">
         <option v-for="cat in categories" :key="cat.id" :value="cat.id">
           {{ cat.name }}
         </option>
@@ -101,6 +89,10 @@ const submitCategory = () => {
           type="number"
           v-model.number="newItemQuantity"
           min="1"
+          max="1000"
+          :disabled="isAddingItem"
+          :aria-invalid="!!quantityError"
+          @input="quantityError = ''"
           class="qty-input"
           title="Кількість"
           placeholder="1"
@@ -108,17 +100,19 @@ const submitCategory = () => {
         <input
           type="text"
           v-model="newItemNote"
+          :disabled="isAddingItem"
           class="note-input"
           placeholder="Примітка (необов'язково)"
         />
         <label class="critical-label" title="Позначити як важливу">
-          <input type="checkbox" v-model="newItemCritical" />
+          <input type="checkbox" v-model="newItemCritical" :disabled="isAddingItem" />
           Важлива
         </label>
-        <button type="submit" :disabled="isAddingItem">
+        <button type="submit" :disabled="isAddingItem || !canAddToCategory(selectedCategoryId)">
           {{ isAddingItem ? 'Додавання...' : 'Додати' }}
         </button>
       </div>
+      <p v-if="quantityError" role="alert">{{ quantityError }}</p>
     </form>
 
     <div class="category-toggle">
@@ -128,7 +122,7 @@ const submitCategory = () => {
     </div>
 
     <form v-if="showCategoryForm" @submit.prevent="submitCategory" class="category-form">
-      <input type="text" v-model="newCategoryName" placeholder="Назва нової категорії (напр., Їжа)" required />
+      <input type="text" v-model="newCategoryName" :disabled="isCreatingCategory" placeholder="Назва нової категорії (напр., Їжа)" required />
       <button type="submit" class="btn-secondary" :disabled="isCreatingCategory">
         {{ isCreatingCategory ? 'Створення...' : 'Створити' }}
       </button>

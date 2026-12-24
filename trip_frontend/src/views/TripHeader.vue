@@ -9,6 +9,10 @@ const props = defineProps({
   currentUserId: { type: Number, required: true },
   isParticipant: { type: Boolean, required: true },
   isArchived: { type: Boolean, required: false, default: false },
+  tripBusy: { type: Boolean, default: false },
+  titleSaveBlocked: { type: Boolean, default: false },
+  datesSaveBlocked: { type: Boolean, default: false },
+  canChangeArchive: { type: Boolean, default: true },
   captureTrip: { type: Function, required: true },
 })
 
@@ -18,9 +22,13 @@ const isEditingTitle = ref(false)
 const newTitle = ref('')
 
 const submitRename = () => {
-  if (!newTitle.value.trim()) return
-  emit('rename', newTitle.value.trim())
-  isEditingTitle.value = false
+  if (props.tripBusy || props.titleSaveBlocked || !isEditingTitle.value || !newTitle.value.trim()) return
+  const title = newTitle.value.trim()
+  if (title === props.trip.title) {
+    isEditingTitle.value = false
+    return
+  }
+  emit('rename', title, () => { isEditingTitle.value = false })
 }
 
 const buildInviteUrl = (token) => `${window.location.origin}/invite/${token}`
@@ -112,11 +120,16 @@ watch([isOwner, () => props.isArchived], ([owner, archived]) => {
 })
 
 const saveDates = () => {
-  emit('change-dates', {
+  if (props.tripBusy || props.datesSaveBlocked || !isEditingDates.value) return
+  const dates = {
     start_date: dateStart.value || null,
     end_date: dateEnd.value || null
-  })
-  isEditingDates.value = false
+  }
+  if (dates.start_date === (props.trip.start_date ?? null) && dates.end_date === (props.trip.end_date ?? null)) {
+    cancelEditDates()
+    return
+  }
+  emit('change-dates', dates, cancelEditDates)
 }
 </script>
 
@@ -128,19 +141,19 @@ const saveDates = () => {
     </h1>
     <div class="trip-dates-row">
       <p v-if="tripDates" class="trip-dates">📅 {{ tripDates }}</p>
-      <button v-if="isOwner && !isEditingDates && !isArchived" class="edit-dates-btn" @click="startEditDates">Змінити дати</button>
+      <button v-if="isOwner && !isEditingDates && !isArchived" class="edit-dates-btn" :disabled="tripBusy" @click="startEditDates">Змінити дати</button>
 
       <div v-if="isEditingDates" class="dates-form">
         <label class="dates-field">
           Початок
-          <input type="date" v-model="dateStart" />
+          <input type="date" v-model="dateStart" :disabled="tripBusy" />
         </label>
         <label class="dates-field">
           Кінець
-          <input type="date" v-model="dateEnd" />
+          <input type="date" v-model="dateEnd" :disabled="tripBusy" />
         </label>
-        <button class="dates-save-btn" @click="saveDates">Зберегти</button>
-        <button class="dates-cancel-btn" @click="cancelEditDates">Скасувати</button>
+        <button class="dates-save-btn" :disabled="tripBusy || datesSaveBlocked" @click="saveDates">Зберегти</button>
+        <button class="dates-cancel-btn" :disabled="tripBusy" @click="cancelEditDates">Скасувати</button>
       </div>
     </div>
     <p class="owner">Організатор: <strong>{{ displayUsername(trip.owner?.username) }}</strong></p>
@@ -154,12 +167,13 @@ const saveDates = () => {
       <!-- Якщо ми ВЖЕ приєдналися -->
       <div v-if="!isOwner && isParticipant" class="joined-status">
         <span class="joined-badge">Ти є учасником</span>
-        <button @click="emit('leave')" class="leave-btn">Вийти з поїздки</button>
+        <button @click="emit('leave')" class="leave-btn" :disabled="tripBusy">Вийти з поїздки</button>
       </div>
       
       <!-- Кнопка видалення поїздки для організатора -->
       <button 
         v-if="isOwner"
+        :disabled="tripBusy"
         @click="emit('delete')" 
         class="delete-trip-btn"
       >
@@ -176,18 +190,21 @@ const saveDates = () => {
       <!-- Архівація поїздки (тільки організатор) -->
       <button
         v-if="isOwner && trip.is_archived"
+        :disabled="!canChangeArchive"
         @click="emit('unarchive')"
         class="unarchive-btn"
       >Повернути з архіву</button>
       <button
         v-else-if="isOwner"
+        :disabled="!canChangeArchive"
         @click="emit('archive')"
         class="archive-btn"
       >Архівувати</button>
 
       <!-- Перейменування поїздки (тільки організатор) -->
       <button 
-        v-if="isOwner && !isArchived" 
+        v-if="isOwner && !isArchived && !isEditingTitle"
+        :disabled="tripBusy"
         @click="isEditingTitle = true; newTitle = trip.title" 
         class="rename-trip-btn"
       >
@@ -195,9 +212,9 @@ const saveDates = () => {
       </button>
 
       <div v-if="isEditingTitle" class="rename-form">
-        <input v-model="newTitle" class="rename-input" placeholder="Нова назва поїздки" />
-        <button @click="submitRename" class="rename-save-btn" :disabled="!newTitle.trim()">Зберегти</button>
-        <button @click="isEditingTitle = false" class="rename-cancel-btn">Скасувати</button>
+        <input v-model="newTitle" class="rename-input" :disabled="tripBusy" placeholder="Нова назва поїздки" />
+        <button @click="submitRename" class="rename-save-btn" :disabled="tripBusy || titleSaveBlocked || !newTitle.trim()">Зберегти</button>
+        <button @click="isEditingTitle = false" class="rename-cancel-btn" :disabled="tripBusy">Скасувати</button>
       </div>
     </div>
   </div>

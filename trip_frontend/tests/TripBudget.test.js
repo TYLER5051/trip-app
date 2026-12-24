@@ -192,20 +192,30 @@ test('an old trip load error cannot interrupt the current trip loading state', a
   expect(toast.error).not.toHaveBeenCalled()
 })
 
-async function mountTripForRefresh() {
+async function mountTripForRefresh({ categories = [{ id: 1, name: 'Спорядження' }], items = [], route = '/trips/1' } = {}) {
   const user = { id: 1, username: 'alice' }
-  const trip = { id: 1, title: 'Початкова назва', owner: user, participants: [] }
-  const readTrip = vi.fn().mockImplementationOnce(() => Response.json(trip))
-  const readCategories = vi.fn().mockImplementation(() => Response.json([{ id: 1, name: 'Спорядження' }]))
+  const trip = { id: 1, title: 'Початкова назва', owner: user, participants: [], total_items: items.length, packed_items: 1 }
+  const readTrip = vi.fn(() => Response.json(trip))
+  const readCategories = vi.fn(() => Response.json(categories))
+  const readItems = vi.fn(({ q, offset }) => {
+    const matches = items.filter(item => !q || item.name.includes(q))
+    return Response.json({ items: matches.slice(offset, offset + 100), total: matches.length })
+  })
   const writeTrip = vi.fn().mockImplementation(() => new Response(null, { status: 204 }))
+  const writeChecklist = vi.fn(() => new Response(null, { status: 204 }))
   const readUser = vi.fn().mockImplementation(() => Response.json(user))
   auth.setSession('token', user.username)
-  vi.stubGlobal('fetch', vi.fn(async (url, { method }) => {
-    const { pathname } = new URL(url)
+  vi.stubGlobal('fetch', vi.fn(async (url, { method, body }) => {
+    const { pathname, searchParams } = new URL(url)
     if (pathname.endsWith('/users/me')) return readUser()
     if (pathname.endsWith('/trips/1')) return method === 'GET' ? readTrip() : writeTrip(method)
-    if (pathname.endsWith('/categories/')) return readCategories()
-    if (pathname.endsWith('/items/')) return Response.json({ items: [], total: 0 })
+    if (pathname.endsWith('/categories/') && method === 'GET') return readCategories()
+    if (pathname.endsWith('/items/') && method === 'GET') {
+      return readItems({ q: searchParams.get('q'), offset: Number(searchParams.get('offset')) })
+    }
+    if (method !== 'GET' && /\/(categories|items)\/(\d+)?(?:\/assign)?$/.test(pathname)) {
+      return writeChecklist(method, pathname, body && JSON.parse(body))
+    }
     throw new Error(`Unexpected request: ${pathname}`)
   }))
   const router = createRouter({
@@ -213,11 +223,11 @@ async function mountTripForRefresh() {
     routes: [{ path: '/trips/:id', name: 'TripDetail', component: TripDetailView }],
   })
   router.addRoute({ path: '/', name: 'Home', component: { render: () => null } })
-  await router.push('/trips/1')
-  const wrapper = mount(TripDetailView, { global: { plugins: [router] } })
+  await router.push(route)
+  const wrapper = mount(TripDetailView, { global: { plugins: [router], stubs: { TripBudget: true } } })
   await flushPromises()
   expect(wrapper.getComponent(TripHeader).props('trip')).toEqual(trip)
-  return { wrapper, router, trip, readTrip, readCategories, readUser, writeTrip }
+  return { wrapper, router, trip, readTrip, readCategories, readItems, readUser, writeTrip, writeChecklist }
 }
 
 test('a temporary refresh error preserves the trip and a read-only retry clears the error', async () => {
@@ -273,6 +283,7 @@ test.each([
 test('a successful rename with a failed category refresh retries reads without repeating the rename', async () => {
   const { wrapper, trip, readTrip, readCategories, writeTrip } = await mountTripForRefresh()
   const renamed = { ...trip, title: 'Нова назва' }
+  writeTrip.mockImplementationOnce(() => Response.json(renamed))
   readTrip.mockImplementation(() => Response.json(renamed))
   readCategories.mockResolvedValueOnce(Response.json({ detail: 'Категорії недоступні' }, { status: 404 }))
 
@@ -283,6 +294,7 @@ test('a successful rename with a failed category refresh retries reads without r
 
   expect(toast.success).toHaveBeenCalledWith('Поїздку перейменовано.')
   expect(toast.error).not.toHaveBeenCalled()
+  expect(wrapper.find('.rename-form').exists()).toBe(false)
   expect(wrapper.getComponent(TripHeader).props('trip')).toEqual(renamed)
   expect(wrapper.text()).toContain('Спорядження')
   expect(wrapper.get('.error').text()).toContain('Категорії недоступні')
@@ -292,6 +304,271 @@ test('a successful rename with a failed category refresh retries reads without r
   expect(wrapper.find('.error').exists()).toBe(false)
   expect(readCategories).toHaveBeenCalledTimes(3)
   expect(writeTrip).toHaveBeenCalledTimes(1)
+})
+
+const checklistCategories = [
+  { id: 11, name: 'Інше' }, { id: 12, name: '__proto__' },
+  { id: 13, name: 'constructor' }, { id: 14, name: 'Порожня' },
+]
+const checklistItems = [
+  { id: 21, category_id: 11, name: 'Намет', quantity: 1, assignments: [] },
+  { id: 22, category_id: null, name: 'Карта', quantity: 1, assignments: [] },
+  { id: 23, category_id: 12, name: 'Ліхтар', quantity: 1, assignments: [] },
+  { id: 24, category_id: 13, name: 'Термос', quantity: 1, assignments: [] },
+  { id: 25, category_id: 11, name: 'Рюкзак', quantity: 1, assignments: [{ quantity: 1, user: { id: 1, username: 'alice' } }] },
+]
+const mountChecklist = () => mountTripForRefresh({ categories: checklistCategories, items: checklistItems })
+const checklistFilter = wrapper => wrapper.findAll('.item-filters select')[1]
+const checklistGroups = wrapper => wrapper.findAll('.category-group').map(group => [
+  group.get('.category-title').text(), group.findAll('.item-name').map(item => item.text()),
+])
+const focusTrip = () => window.dispatchEvent(new Event('focus'))
+
+test('checklist focus refreshes assignments with unchanged progress and shares the in-flight GET', async () => {
+  const { wrapper, trip, readItems, readTrip } = await mountChecklist()
+  await wrapper.get('input[type="search"]').setValue('Рюкзак')
+  focusTrip()
+  await flushPromises()
+  expect(checklistGroups(wrapper)).toEqual([['Інше: 1/1', ['Рюкзак']]])
+  await checklistFilter(wrapper).setValue('11')
+  expect(wrapper.get('.assignee-badge').text()).toContain('alice')
+  const progress = wrapper.get('.progress-label').text()
+  const updated = { ...checklistItems[4], assignments: [{ quantity: 1, user: { id: 2, username: 'bob' } }] }
+  const response = Promise.withResolvers()
+  const tripResponse = Promise.withResolvers()
+  readItems.mockReturnValueOnce(response.promise)
+  readTrip.mockReturnValueOnce(tripResponse.promise)
+  readItems.mockClear()
+  readTrip.mockClear()
+
+  focusTrip()
+  focusTrip()
+  expect(readItems).toHaveBeenCalledExactlyOnceWith({ q: 'Рюкзак', offset: 0 })
+  expect(readTrip).toHaveBeenCalledTimes(1)
+  response.resolve(Response.json({ items: [updated], total: 1 }))
+  tripResponse.resolve(Response.json(trip))
+  await flushPromises()
+
+  expect(wrapper.get('.progress-label').text()).toBe(progress)
+  expect(checklistFilter(wrapper).element.value).toBe('11')
+  expect(wrapper.get('input[type="search"]').element.value).toBe('Рюкзак')
+  expect(wrapper.get('.assignee-badge').text()).toContain('bob')
+
+  await checklistFilter(wrapper).setValue('')
+  await wrapper.get('input[type="search"]').setValue('')
+  focusTrip()
+  await flushPromises()
+  expect(checklistGroups(wrapper).map(([title]) => title)).toEqual([
+    'Інше: 1/2', '__proto__: 0/1', 'constructor: 0/1', 'Порожня: 0/0', 'Без категорії: 0/1',
+  ])
+})
+
+test('a failed later page preserves the last complete checklist; retry reads all pages without writing', async () => {
+  const items = Array.from({ length: 101 }, (_, id) => ({ ...checklistItems[0], id: id + 1, name: `Річ ${id + 1}` }))
+  const { wrapper, readItems, readTrip, readCategories, writeChecklist } = await mountTripForRefresh({ categories: checklistCategories, items })
+  expect(wrapper.findAll('.item-row')).toHaveLength(101)
+  readItems.mockImplementationOnce(() => Response.json({ items: items.slice(0, 100), total: 102 }))
+  readItems.mockImplementationOnce(() => Response.json({ detail: 'Тимчасова помилка' }, { status: 503 }))
+  focusTrip()
+  await flushPromises()
+
+  expect(wrapper.get('.items-read-error').text()).toContain('можуть бути застарілими')
+  expect(wrapper.get('.items-read-error').text()).not.toContain('Перевірте підключення')
+  expect(wrapper.get('.items-read-error button').text()).toBe('Оновити дані')
+  expect(wrapper.get('input[type="search"]').isVisible()).toBe(true)
+  expect(wrapper.findAll('.item-row')).toHaveLength(101)
+  expect(wrapper.find('.items-empty').exists()).toBe(false)
+  readItems.mockClear()
+  readTrip.mockClear()
+  readCategories.mockClear()
+  await wrapper.get('.items-read-error button').trigger('click')
+  await flushPromises()
+
+  expect(readItems.mock.calls).toEqual([[{ q: null, offset: 0 }], [{ q: null, offset: 100 }]])
+  expect(readTrip).not.toHaveBeenCalled()
+  expect(readCategories).not.toHaveBeenCalled()
+  expect(writeChecklist).not.toHaveBeenCalled()
+  expect(toast.error).not.toHaveBeenCalled()
+  expect(wrapper.find('.items-read-error').exists()).toBe(false)
+  expect(wrapper.findAll('.item-row')).toHaveLength(101)
+})
+
+test('an old focus GET cannot undo a successful assignment or clear the new read status', async () => {
+  const { wrapper, readItems, writeChecklist } = await mountChecklist()
+  const stale = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  readItems.mockReturnValueOnce(stale.promise).mockReturnValueOnce(fresh.promise)
+  const updated = { ...checklistItems[0], assignments: checklistItems[4].assignments }
+  writeChecklist.mockImplementationOnce(() => Response.json(updated))
+
+  focusTrip()
+  await wrapper.get('input[title="Взяти річ"]').trigger('click')
+  await flushPromises()
+  expect(writeChecklist).toHaveBeenCalledExactlyOnceWith('POST', expect.stringMatching(/\/items\/21\/assign$/), { quantity: 1 })
+  expect(wrapper.findAll('.assignee-badge')).toHaveLength(2)
+  expect(wrapper.get('[role="status"]').text()).toContain('Оновлюємо список')
+
+  stale.resolve(Response.json({ items: checklistItems, total: checklistItems.length }))
+  await flushPromises()
+  expect(wrapper.findAll('.assignee-badge')).toHaveLength(2)
+  expect(wrapper.get('[role="status"]').text()).toContain('Оновлюємо список')
+
+  fresh.resolve(Response.json({ detail: 'Тимчасова помилка' }, { status: 503 }))
+  await flushPromises()
+  expect(wrapper.findAll('.assignee-badge')).toHaveLength(2)
+  expect(wrapper.get('.items-read-error').text()).toContain('можуть бути застарілими')
+  expect(toast.error).not.toHaveBeenCalled()
+})
+
+test('budget focus skips checklist reads; a first checklist error is not shown as an empty list', async () => {
+  const { wrapper, router, readItems } = await mountTripForRefresh({ route: '/trips/1?tab=budget' })
+  focusTrip()
+  await flushPromises()
+  expect(readItems).not.toHaveBeenCalled()
+
+  const initial = Promise.withResolvers()
+  readItems.mockReturnValueOnce(initial.promise)
+  await router.push('/trips/1?tab=items')
+  expect(wrapper.get('[role="status"]').text()).toContain('Завантажуємо список')
+  initial.resolve(Response.json({ detail: 'Тимчасова помилка' }, { status: 503 }))
+  await flushPromises()
+  expect(wrapper.get('.items-read-error').text()).not.toContain('застарілими')
+  expect(wrapper.get('.items-read-error button').text()).toBe('Спробувати ще раз')
+  expect(wrapper.find('input[type="search"]').exists()).toBe(false)
+  expect(wrapper.find('.items-empty').exists()).toBe(false)
+
+  await wrapper.get('.items-read-error button').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.items-empty').text()).toContain('немає жодної речі')
+
+  readItems.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  await wrapper.get('input[type="search"]').setValue('Невідома річ')
+  focusTrip()
+  await flushPromises()
+  expect(wrapper.get('.items-read-error').text()).toContain('Перевірте підключення')
+  expect(wrapper.find('.items-empty').exists()).toBe(false)
+  expect(wrapper.get('input[type="search"]').isVisible()).toBe(true)
+  await wrapper.get('.items-read-error button').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.items-empty').text()).toBe('За вашим запитом нічого не знайдено')
+  expect(checklistGroups(wrapper)).toEqual([])
+  expect(wrapper.get('input[type="search"]').element.value).toBe('Невідома річ')
+})
+
+test('a late read error from the previous search cannot replace the current checklist status', async () => {
+  const { wrapper, readItems } = await mountChecklist()
+  await checklistFilter(wrapper).setValue('11')
+  const stale = Promise.withResolvers()
+  const current = Promise.withResolvers()
+  readItems.mockReturnValueOnce(stale.promise).mockReturnValueOnce(current.promise)
+  focusTrip()
+  await wrapper.get('input[type="search"]').setValue('Намет')
+  focusTrip()
+  expect(readItems.mock.calls.slice(-2)).toEqual([[{ q: null, offset: 0 }], [{ q: 'Намет', offset: 0 }]])
+
+  stale.resolve(Response.json({ detail: 'Помилка старого запиту' }, { status: 503 }))
+  await flushPromises()
+  expect(wrapper.find('.items-read-error').exists()).toBe(false)
+  expect(wrapper.get('[role="status"]').text()).toContain('Завантажуємо список')
+
+  current.resolve(Response.json({ items: [checklistItems[0]], total: 1 }))
+  await flushPromises()
+  expect(checklistFilter(wrapper).element.value).toBe('11')
+  expect(checklistGroups(wrapper)).toEqual([['Інше: 0/1', ['Намет']]])
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+})
+
+test('checklist groups every item by ID, preserving special names, the empty category and separate null', async () => {
+  const { wrapper } = await mountChecklist()
+  expect(checklistGroups(wrapper)).toEqual([
+    ['Інше: 1/2', ['Намет', 'Рюкзак']],
+    ['__proto__: 0/1', ['Ліхтар']],
+    ['constructor: 0/1', ['Термос']],
+    ['Порожня: 0/0', []],
+    ['Без категорії: 0/1', ['Карта']],
+  ])
+  expect(wrapper.findAll('.category-group')[4].find('.category-actions').exists()).toBe(false)
+  await checklistFilter(wrapper).setValue('11')
+  await wrapper.get('.item-filters input').setValue(true)
+  expect(checklistGroups(wrapper)).toEqual([['Інше: 1/2', ['Намет']]])
+  await checklistFilter(wrapper).findAll('option').at(-1).setValue()
+  expect(checklistGroups(wrapper)).toEqual([['Без категорії: 0/1', ['Карта']]])
+})
+
+test('category rename preserves the filter and group DOM identity; deletion resets the filter', async () => {
+  const { wrapper, readTrip, trip, readCategories, readItems, writeChecklist } = await mountChecklist()
+  readTrip.mockImplementation(() => Response.json(trip))
+  await checklistFilter(wrapper).setValue('11')
+  const group = wrapper.get('.category-group')
+  const element = group.element
+  const renamed = { id: 11, name: 'Оновлена' }
+  writeChecklist.mockImplementationOnce(() => Response.json(renamed))
+  readCategories.mockImplementationOnce(() => Response.json([renamed, ...checklistCategories.slice(1)]))
+  readItems.mockImplementationOnce(() => Response.json({ total: checklistItems.length, items: checklistItems.map(item => item.category_id === 11
+    ? { ...item, category: checklistCategories[0] } : item) }))
+  await group.get('[title="Перейменувати категорію"]').trigger('click')
+  await group.get('.rename-input').setValue(renamed.name)
+  await group.get('.cat-action.save').trigger('click')
+  await flushPromises()
+
+  expect(writeChecklist).toHaveBeenLastCalledWith('PATCH', expect.stringMatching(/\/categories\/11$/), { name: renamed.name })
+  expect(group.find('.rename-input').exists()).toBe(false)
+  expect(checklistFilter(wrapper).element.value).toBe('11')
+  expect(wrapper.get('.category-group').element).toBe(element)
+  expect(checklistGroups(wrapper)).toEqual([['Оновлена: 1/2', ['Намет', 'Рюкзак']]])
+
+  readCategories.mockImplementationOnce(() => Response.json(checklistCategories.slice(1)))
+  readItems.mockImplementationOnce(() => Response.json({ total: checklistItems.length, items: checklistItems.map(item => item.category_id === 11
+    ? { ...item, category_id: null } : item) }))
+  await group.get('[title="Видалити категорію"]').trigger('click')
+  expect(wrapper.get('.delete-cat-modal .hint').text()).toContain('Речей у категорії: 2')
+  await wrapper.get('.delete-cat-modal .btn-danger').trigger('click')
+  await flushPromises()
+
+  expect(checklistFilter(wrapper).element.value).toBe('')
+  expect(checklistGroups(wrapper)).toEqual([
+    ['__proto__: 0/1', ['Ліхтар']], ['constructor: 0/1', ['Термос']], ['Порожня: 0/0', []],
+    ['Без категорії: 1/3', ['Намет', 'Карта', 'Рюкзак']],
+  ])
+})
+
+test('drag and drop distinguishes a real category, null and a drop in the same group', async () => {
+  const { wrapper, trip, readTrip, writeChecklist } = await mountChecklist()
+  readTrip.mockImplementation(() => Response.json(trip))
+  const drag = async (from, to) => {
+    const groups = wrapper.findAll('.category-group')
+    const dataTransfer = { setData: vi.fn() }
+    await groups[from].get('.item-row').trigger('dragstart', { dataTransfer })
+    await groups[to].trigger('dragover')
+    expect(groups[to].classes()).toContain('drag-over')
+    await groups[to].trigger('drop')
+    await flushPromises()
+    expect(wrapper.find('.drag-over').exists()).toBe(false)
+  }
+
+  await drag(0, 0)
+  expect(writeChecklist).not.toHaveBeenCalled()
+  await drag(0, 4)
+  expect(writeChecklist).toHaveBeenLastCalledWith('PATCH', expect.stringMatching(/\/items\/21$/), { category_id: null })
+  await drag(4, 0)
+  expect(writeChecklist).toHaveBeenLastCalledWith('PATCH', expect.stringMatching(/\/items\/22$/), { category_id: 11 })
+  expect(writeChecklist).toHaveBeenCalledTimes(2)
+})
+
+test('the add-item form selects a newly created category by the ID returned by the API', async () => {
+  const { wrapper, trip, readTrip, readCategories, writeChecklist } = await mountChecklist()
+  readTrip.mockImplementation(() => Response.json(trip))
+  writeChecklist.mockImplementationOnce(() => Response.json({ id: 15, name: 'Нова категорія' }))
+  readCategories.mockImplementationOnce(() => Response.json([...checklistCategories, { id: 15, name: 'Інша назва' }]))
+
+  await wrapper.get('.category-toggle a').trigger('click')
+  const form = wrapper.findAll('.add-item-card form')[1]
+  await form.get('input').setValue('Нова категорія')
+  await form.trigger('submit')
+  await flushPromises()
+
+  expect(writeChecklist).toHaveBeenCalledExactlyOnceWith('POST', expect.stringMatching(/\/categories\/$/), { name: 'Нова категорія' })
+  expect(wrapper.get('.item-form select').element.value).toBe('15')
 })
 
 test('a blocked redirect after deleting a trip clears its context and retries only navigation', async () => {

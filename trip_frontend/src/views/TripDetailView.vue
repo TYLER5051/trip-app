@@ -6,6 +6,7 @@ import api, { hasCurrentUserData } from '../services/api'
 import auth from '../stores/auth'
 import { useNavigation } from '../router/navigation'
 import { formatMoney } from '../utils/money'
+import { itemQuantityError, parseItemQuantity } from '../utils/itemQuantity'
 import { displayUser, displayUsername, isDeletedUsername } from '../utils/userDisplay'
 import TripHeader from './TripHeader.vue'
 import TripParticipants from './TripParticipants.vue'
@@ -38,8 +39,8 @@ const categories = ref([])
 const isLoading = ref(true)
 const tripReadError = ref('')
 const categoriesReadError = ref('')
-const itemsReadError = ref('')
-const readError = computed(() => tripReadError.value || categoriesReadError.value || itemsReadError.value)
+const itemsReadError = ref(null)
+const readError = computed(() => tripReadError.value || categoriesReadError.value)
 const accessError = ref(null)
 const tripActionCompleted = ref(false)
 
@@ -68,80 +69,110 @@ const captureChildTripRead = id => captureTripRead(captureTrip(id))
 // робимо за id (не за username), щоб зміна логіна не ламала кнопки.
 const currentUserId = ref(null)
 const currentUserError = ref('')
-const pendingItemId = ref(null)
-const isAddingItem = ref(false)
+const pendingItems = ref(new Map())
+const pendingCategories = ref(new Set())
+const addingItemCategoryId = ref(null)
+const isAddingItem = computed(() => addingItemCategoryId.value !== null)
 const isCreatingCategory = ref(false)
+const createdCategoryId = ref(null)
 const isCopyingTrip = ref(false)
+const unknownFormWrites = ref(new Set())
+const checkingFormWrites = ref(false)
+const formWritesChecked = ref(false)
+const isFormWriteBlocked = key => unknownFormWrites.value.has(key)
+const needsChecklistReview = computed(() => [...unknownFormWrites.value].some(key => !key.startsWith('trip:')))
+const canCheckFormWrites = computed(() => !needsChecklistReview.value || (activeTab.value === 'items' && !itemQ.value))
 
-// ---- Речі беремо з сервера: пошук (GET /trips/:id/items/), без пагінації ----
-const items = ref([])
 const itemSearchInput = ref('')
-const itemQ = ref('')
+const itemQ = computed(() => itemSearchInput.value.trim())
+const itemSnapshot = ref(null)
+const hasItemsSnapshot = computed(() => itemSnapshot.value?.q === itemQ.value)
+const items = computed(() => hasItemsSnapshot.value ? itemSnapshot.value.items : [])
+const itemsLoading = ref(false)
 
 let itemSearchTimer = null
 let itemsSeq = 0
+let itemsRead
 
-watch(itemSearchInput, () => {
+const invalidateItemsRead = () => {
+  itemsSeq += 1
+  itemsRead?.supersede()
+  itemsRead = null
+  itemsLoading.value = false
+}
+
+watch(itemQ, () => {
   clearTimeout(itemSearchTimer)
   const context = captureTrip()
   if (!context.isCurrent()) return
-  itemSearchTimer = setTimeout(() => {
-    if (!context.isCurrent()) return
-    itemQ.value = itemSearchInput.value.trim()
-    void fetchItems(context)
-  }, 300)
-})
+  invalidateItemsRead()
+  itemsReadError.value = null
+  itemSearchTimer = setTimeout(() => void fetchItems(context), 300)
+}, { flush: 'sync' })
 
 onUnmounted(() => {
   clearTimeout(itemSearchTimer)
 })
 
-// race-guard: якщо користувач швидко ввів новий пошук або змінив дані,
-// відповідь старого запиту ігнорується.
-// Бекенд віддає максимум 100 речей за запит. Куди більше 1 сторінки — решту
-// качаємо паралельно (Promise.all), щоб не тягнути сторінки послідовно.
-const fetchItems = async (context = captureTrip()) => {
-  if (!context.isCurrent() || currentUserId.value === null) return
+const fetchItems = (context = captureTrip()) => {
+  if (!context.isCurrent() || currentUserId.value === null || activeTab.value !== 'items') return
+  clearTimeout(itemSearchTimer)
+  const q = itemQ.value
+  if (itemsLoading.value && itemsRead?.tripSeq === context.seq && itemsRead.q === q) return itemsRead.promise
   const seq = ++itemsSeq
-  const isCurrent = () => seq === itemsSeq && context.isCurrent()
-  const params = new URLSearchParams()
-  params.set('limit', '100')
-  if (itemQ.value) params.set('q', itemQ.value)
+  const isCurrent = () => seq === itemsSeq && q === itemQ.value && context.isCurrent()
+  itemsLoading.value = true
 
+  const limit = 100
   const pageUrl = (offset) => {
-    const p = new URLSearchParams(params)
-    p.set('offset', String(offset))
+    const p = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (q) p.set('q', q)
     return `/trips/${context.id}/items/?${p.toString()}`
   }
 
-  try {
-    const first = await api.get(pageUrl(0))
-    if (!isCurrent()) return
+  const readPage = offset => api.get(pageUrl(offset), {
+    validate: data => Array.isArray(data.items) && Number.isSafeInteger(data.total) && data.total >= 0,
+  })
+  let supersede
+  const superseded = new Promise(resolve => { supersede = resolve })
+  const read = (async () => {
+    try {
+      const first = await readPage(0)
+      if (!isCurrent()) return
+      const pageCount = Math.max(1, Math.ceil(first.total / limit))
+      const rest = await Promise.allSettled(Array.from({ length: pageCount - 1 }, (_, i) => readPage((i + 1) * limit)))
+      if (!isCurrent()) return
 
-    const total = first.total ?? first.items.length
-    const pagesNeeded = Math.max(1, Math.ceil(total / 100))
-
-    if (pagesNeeded <= 1) {
-      items.value = first.items
-      itemsReadError.value = ''
-      return
+      const pages = [first]
+      for (const page of rest) {
+        if (page.status === 'rejected') throw page.reason
+        pages.push(page.value)
+      }
+      const all = pages.flatMap(page => page.items)
+      if (pages.some((page, i) => page.total !== first.total ||
+        page.items.length !== Math.min(limit, first.total - i * limit)) ||
+        new Set(all.map(item => item?.id)).size !== first.total) {
+        throw new Error('Список змінився під час завантаження або отримано не всі речі.')
+      }
+      itemSnapshot.value = { q, items: all }
+      itemsReadError.value = null
+    } catch (error) {
+      if (isCurrent()) itemsReadError.value = { isNetwork: error.kind === 'network' }
+    } finally {
+      if (isCurrent()) itemsLoading.value = false
     }
-
-    const rest = await Promise.all(
-      Array.from({ length: pagesNeeded - 1 }, (_, i) => api.get(pageUrl((i + 1) * 100)))
-    )
-    if (!isCurrent()) return
-
-    items.value = [].concat(first.items, ...rest.map(r => r.items))
-    itemsReadError.value = ''
-  } catch (error) {
-    if (isCurrent()) itemsReadError.value = error.message
-  }
+  })()
+  const promise = Promise.race([read, superseded])
+  itemsRead = { tripSeq: context.seq, q, promise, supersede }
+  return promise
 }
+
+const retryItemsRead = () => fetchItems()
 
 // Завантаження даних поїздки, категорій та речей
 let tripRead
 let tripReadVersion = 0
+let latestWriteRefresh
 const fullTripRead = ref(null)
 const invalidateTripRead = () => {
   tripReadVersion += 1
@@ -199,18 +230,20 @@ const fetchTripData = async (context) => {
   }
 }
 
-//оновлюємо одну річ у локальному списку за id — без перезавантаження всього списку
-const applyItemUpdate = (updated) => {
-  if (!updated) return
-  const idx = items.value.findIndex(i => i.id === updated.id)
-  if (idx !== -1) items.value[idx] = updated
-  else items.value.push(updated)
+const updateItemSnapshot = (id, fields) => {
+  const snapshot = itemSnapshot.value
+  const item = snapshot?.items.find(item => sameTrip(item.id, id))
+  if (!item) return
+  if (fields) Object.assign(item, fields)
+  else snapshot.items = snapshot.items.filter(item => !sameTrip(item.id, id))
 }
 
 const itemResponse = id => ({ validate: data => Number.isSafeInteger(data.id) && sameTrip(data.id, id) && Array.isArray(data.assignments) })
 const tripResponse = id => ({ validate: data => Number.isSafeInteger(data.id) && sameTrip(data.id, id) && Array.isArray(data.participants) })
+const categoryResponse = id => ({
+  validate: data => Number.isSafeInteger(data.id) && data.id > 0 && (id == null || sameTrip(data.id, id)) && typeof data.name === 'string',
+})
 
-// Оновлюємо лише статистику поїздки (список речей уже актуальний)
 const refreshTripStats = async (context, reloadItems = false) => {
   if (!context.isCurrent()) return
   const isCurrent = captureTripRead(context)
@@ -218,60 +251,141 @@ const refreshTripStats = async (context, reloadItems = false) => {
   if (isCurrent()) historyVersion.value += 1
 }
 
-const refreshAfterWrite = context => {
+const refreshAfterWrite = async (context, refresh = fetchTripData) => {
+  if (!context.isCurrent()) return
   invalidateTripRead()
-  itemsSeq += 1
-  return fetchTripData(context)
+  invalidateItemsRead()
+  latestWriteRefresh = refresh(context)
+  while (context.isCurrent()) {
+    const pending = latestWriteRefresh
+    await pending
+    if (!context.isCurrent()) return
+    if (latestWriteRefresh !== pending) continue
+    if (activeTab.value !== 'items') return
+    await (itemsRead?.promise ?? fetchItems(context))
+    if (context.isCurrent() && latestWriteRefresh === pending && itemsRead?.q === itemQ.value && !itemsLoading.value) return
+  }
 }
 
 const refreshItemsAfterWrite = (context, updated) => {
-  if (fullTripRead.value) return refreshAfterWrite(context)
-  invalidateTripRead()
-  itemsSeq += 1
-  applyItemUpdate(updated)
-  return refreshTripStats(context)
+  if (updated) updateItemSnapshot(updated.id, { assignments: updated.assignments })
+  return refreshAfterWrite(context, fullTripRead.value ? fetchTripData : ctx => refreshTripStats(ctx, true))
 }
 
-const writeAndRefresh = async (context, write, message, busy) => {
+const reportFormWriteError = (error, formKey) => {
+  if (formKey && (error.outcomeUnknown || error.status >= 500)) {
+    unknownFormWrites.value.add(formKey)
+    formWritesChecked.value = false
+    toast.error('Результат збереження невідомий. Оновіть дані й перевірте зміни, перш ніж зберігати знову.')
+  } else {
+    toast.error(error.message)
+  }
+}
+
+const checkFormWrites = async () => {
+  const context = captureTrip()
+  if (!context.isCurrent() || !canCheckFormWrites.value || checkingFormWrites.value) return
+  const count = unknownFormWrites.value.size
+  checkingFormWrites.value = true
+  try {
+    await refreshAfterWrite(context)
+    if (context.isCurrent() && unknownFormWrites.value.size === count && !readError.value &&
+      canCheckFormWrites.value && (!needsChecklistReview.value || (hasItemsSnapshot.value && !itemsReadError.value))) {
+      formWritesChecked.value = true
+    }
+  } finally {
+    if (context.isCurrent()) checkingFormWrites.value = false
+  }
+}
+
+const acknowledgeFormWrites = () => {
+  if (!captureTrip().isCurrent() || !formWritesChecked.value) return
+  unknownFormWrites.value.clear()
+  formWritesChecked.value = false
+}
+
+const reportCreateError = error => {
+  const rejected = !error.outcomeUnknown && error.status >= 400 && error.status < 500 && error.status !== 408
+  toast.error(rejected ? error.message : 'Результат створення невідомий. Перевірте список перед повторною спробою.')
+}
+
+const writeAndRefresh = async (context, write, message, busy, apply, formKey, onSuccess, reportError = error => reportFormWriteError(error, formKey)) => {
   if (!context.isCurrent() || busy?.value) return
   if (busy) busy.value = true
   try {
-    await write()
+    let result
+    try {
+      result = await write()
+    } catch (error) {
+      if (context.isCurrent()) reportError(error)
+      return
+    }
     if (!context.isCurrent()) return
+    apply?.(result)
+    onSuccess?.()
     toast.success(message)
     await refreshAfterWrite(context)
-  } catch (error) {
-    if (context.isCurrent()) toast.error(error.message)
   } finally {
     if (context.isCurrent() && busy) busy.value = false
   }
 }
 
-const hasItem = id => items.value.some(item => sameTrip(item.id, id))
+const findItem = id => items.value.find(item => sameTrip(item.id, id))
 const hasCategory = id => categories.value.some(category => sameTrip(category.id, id))
+
+const isCategoryBeingRemoved = id => sameTrip(id, deletingCategory.value?.id)
+const isCategoryBusy = id => isManagingTrip.value || pendingCategories.value.has(String(id)) ||
+  isCategoryBeingRemoved(id) || sameTrip(id, deletingCategory.value?.moveTo)
+const isItemBusy = item => isManagingTrip.value || pendingItems.value.has(String(item.id)) ||
+  isCategoryBeingRemoved(item.category_id)
+
+const claimItem = (context, id, destination) => {
+  const item = findItem(id)
+  if (!context.isCurrent() || isArchived.value || !item || isItemBusy(item) || isCategoryBeingRemoved(destination)) return
+  const key = String(id)
+  pendingItems.value.set(key, [item.category_id, destination])
+  return () => { if (context.isCurrent()) pendingItems.value.delete(key) }
+}
+
+const writeItem = async (context, id, fields, message, formKey, onSuccess) => {
+  if (isFormWriteBlocked(formKey)) return
+  const release = claimItem(context, id, fields?.category_id)
+  if (!release) return
+  try {
+    const url = `/items/${id}`
+    const write = fields ? () => api.patch(url, fields, itemResponse(id))
+      : () => api.delete(url, undefined, { allowEmpty: true })
+    await writeAndRefresh(context, write, message, undefined, () => {
+      const category = categories.value.find(cat => sameTrip(cat.id, fields?.category_id)) ?? null
+      updateItemSnapshot(id, fields && Object.hasOwn(fields, 'category_id') ? { ...fields, category } : fields)
+    }, formKey, onSuccess)
+  } finally {
+    release()
+  }
+}
 
 // Групування речей за категоріями
 const groupedItems = computed(() => {
-  const groups = {}
+  const groups = new Map()
   // Спочатку кладемо всі категорії, щоб навіть порожні були видимі
   // (інакше порожню категорію неможливо було б видалити з інтерфейсу)
   categories.value.forEach(cat => {
-    groups[cat.name] = []
+    groups.set(cat.id, { categoryId: cat.id, category: cat, name: cat.name, items: [] })
   })
 
   items.value.forEach(item => {
-    const categoryObj = item.category || categories.value.find(c => c.id == item.category_id)
-    const categoryName = categoryObj ? categoryObj.name : 'Інше'
-
-    if (!groups[categoryName]) {
-      groups[categoryName] = []
+    const id = item.category_id
+    if (!groups.has(id)) {
+      const name = id === null ? 'Без категорії'
+        : (item.category?.id === id ? item.category.name : `Категорія #${id}`)
+      groups.set(id, { categoryId: id, category: null, name, items: [] })
     }
-    groups[categoryName].push(item)
+    groups.get(id).items.push(item)
   })
 
   // Важливі речі — першими в своїй категорії, далі за порядком створення
-  Object.values(groups).forEach(list => {
-    list.sort((a, b) => (b.is_critical === true) - (a.is_critical === true) || a.id - b.id)
+  groups.forEach(group => {
+    group.items.sort((a, b) => (b.is_critical === true) - (a.is_critical === true) || a.id - b.id)
   })
 
   return groups
@@ -310,7 +424,7 @@ let copySourcesSeq = 0
 
 const openCopyModal = async () => {
   const context = captureTrip()
-  if (!context.isCurrent() || isCopyingTrip.value) return
+  if (!context.isCurrent() || isArchived.value || isManagingTrip.value || isCopyingTrip.value || isDeletingCategory.value) return
   const seq = ++copySourcesSeq
   const isCurrent = () => context.isCurrent() && seq === copySourcesSeq
   showCopyModal.value = true
@@ -342,7 +456,8 @@ const closeCopyModal = () => {
 
 const handleCopyItems = async (sourceTripId) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !showCopyModal.value || isCopyingTrip.value ||
+  if (!context.isCurrent() || isArchived.value || isManagingTrip.value || isDeletingCategory.value ||
+    !showCopyModal.value || isCopyingTrip.value ||
     !copySourceTrips.value.some(source => sameTrip(source.id, sourceTripId))) return
   isCopyingTrip.value = true
   try {
@@ -352,7 +467,7 @@ const handleCopyItems = async (sourceTripId) => {
     if (!context.isCurrent()) return
     closeCopyModal()
     const extra = res.skipped_items
-      ? ` Пропущено дублікатів: ${res.skipped_items}.`
+      ? ` Пропущено речей з однаковою назвою (без урахування регістру): ${res.skipped_items}.`
       : ''
     toast.success(`${res.message} Додано речей: ${res.copied_items}.${extra}`)
     await refreshAfterWrite(context)
@@ -365,6 +480,11 @@ const handleCopyItems = async (sourceTripId) => {
 
 const tripAction = ref(null)
 const isManagingTrip = ref(false)
+const isEditingTrip = ref(false)
+const tripBusy = computed(() => isManagingTrip.value || isEditingTrip.value)
+const checklistBusy = computed(() => pendingItems.value.size > 0 || pendingCategories.value.size > 0 ||
+  isAddingItem.value || isCreatingCategory.value || isDeletingCategory.value || isCopyingTrip.value)
+const canManageTripNow = computed(() => !tripBusy.value && !checklistBusy.value)
 const cancelTripActionButton = ref(null)
 const isReviewingBalance = computed(() => ['leave', 'remove'].includes(tripAction.value?.kind))
 const tripActionTitle = computed(() => {
@@ -387,7 +507,7 @@ const canManageTrip = (kind, userId) => {
 
 const askTripAction = async (kind, userId = currentUserId.value) => {
   const context = captureTrip()
-  if (!context.isCurrent() || tripAction.value || isManagingTrip.value || !canManageTrip(kind, userId)) return
+  if (!context.isCurrent() || tripAction.value || tripBusy.value || !canManageTrip(kind, userId)) return
   const participant = trip.value.participants.find(p => p.id === userId)
   const action = {
     kind, userId, tripId: context.id, username: displayUsername(participant?.username),
@@ -442,11 +562,16 @@ const refreshMembership = async () => {
 const onTripFocus = () => {
   if (!trip.value || isLoading.value || activeTab.value === 'budget' || isManagingTrip.value) return
   void refreshMembership().catch(() => {})
+  if (activeTab.value === 'items' && !fullTripRead.value) void fetchItems()
 }
+
+watch(activeTab, tab => {
+  if (tab === 'items' && !isLoading.value && !fullTripRead.value) void fetchItems()
+})
 
 const confirmTripAction = async () => {
   const action = tripAction.value
-  if (!action || action.loadingBalance || isManagingTrip.value || !canManageTrip(action.kind, action.userId)) return
+  if (!action || action.loadingBalance || !canManageTripNow.value || !canManageTrip(action.kind, action.userId)) return
   const context = captureTrip(action.tripId)
   if (!context.isCurrent()) return
   const exitsTrip = action.kind === 'leave' || action.kind === 'delete'
@@ -491,46 +616,75 @@ const confirmTripAction = async () => {
 }
 
 
-const createCategory = (categoryName) => {
+const createCategory = (categoryName, onSuccess) => {
   const context = captureTrip()
+  const name = categoryName.trim()
+  if (!context.isCurrent() || isArchived.value || isManagingTrip.value) return
   return writeAndRefresh(context,
-    () => api.post(`/trips/${context.id}/categories/`, { name: categoryName }, { allowEmpty: true }),
-    'Категорію успішно створено.', isCreatingCategory)
+    () => api.post(`/trips/${context.id}/categories/`, { name }, categoryResponse()),
+    'Категорію успішно створено.', isCreatingCategory, created => {
+      categories.value = [...categories.value.filter(cat => cat.id !== created.id), created]
+      createdCategoryId.value = created.id
+    }, undefined, onSuccess, reportCreateError)
 }
 
 
 // Перейменування категорії (тільки організатор або автор категорії)
-const renameCategory = ({ id, name }) => {
+const renameCategory = async ({ id, name }, onSuccess) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !hasCategory(id)) return
+  const formKey = `category:rename:${id}`
+  if (!context.isCurrent() || isArchived.value || !hasCategory(id) || isCategoryBusy(id) || isFormWriteBlocked(formKey)) return
   if (!name || name.trim().length < 2) {
     toast.error('Назва категорії має містити щонайменше 2 символи')
     return
   }
+  const title = name.trim()
+  if (categories.value.find(category => sameTrip(category.id, id))?.name === title) return
 
-  return writeAndRefresh(context,
-    () => api.patch(`/trips/${context.id}/categories/${id}`, { name: name.trim() }, { allowEmpty: true }),
-    'Категорію перейменовано.')
+  const key = String(id)
+  pendingCategories.value.add(key)
+  try {
+    await writeAndRefresh(context,
+      () => api.patch(`/trips/${context.id}/categories/${id}`, { name: title }, categoryResponse(id)),
+      'Категорію перейменовано.', undefined, () => {
+        categories.value = categories.value.map(category => sameTrip(category.id, id) ? { ...category, name: title } : category)
+      }, formKey, onSuccess)
+  } finally {
+    if (context.isCurrent()) pendingCategories.value.delete(key)
+  }
 }
 
-// Видалення категорії (тільки організатор або автор) — речі переносяться в «Інше»
+// Видалення категорії (тільки організатор або автор) — речі залишаються без категорії
 // або у вибрану категорію через move_to
 const categoryToDelete = ref(null)
 const deleteTargetCategoryId = ref('')
-const isDeletingCategory = ref(false)
+const deletingCategory = ref(null)
+const isDeletingCategory = computed(() => deletingCategory.value !== null)
+
+const canDeleteCategory = computed(() => {
+  const id = categoryToDelete.value?.id
+  const moveTo = deleteTargetCategoryId.value
+  return !isArchived.value && !isDeletingCategory.value && !isCopyingTrip.value && hasCategory(id) && !isCategoryBusy(id) &&
+    !isFormWriteBlocked(`category:delete:${id}`) &&
+    (!moveTo || (hasCategory(moveTo) && !sameTrip(id, moveTo) && !isCategoryBusy(moveTo))) &&
+    !sameTrip(id, addingItemCategoryId.value) &&
+    !Array.from(pendingItems.value.values()).some(ids => ids.some(categoryId => sameTrip(id, categoryId)))
+})
 
 const toDeleteItemCount = computed(() => {
   const cat = categoryToDelete.value
   if (!cat) return 0
   return items.value.filter(i => i.category_id === cat.id).length
 })
+const hasCategoryItemCount = computed(() => hasItemsSnapshot.value && !itemQ.value && !itemsReadError.value && !itemsLoading.value)
 
 const otherCategories = computed(() =>
   (categories.value || []).filter(c => categoryToDelete.value && c.id !== categoryToDelete.value.id)
 )
 
 const askDeleteCategory = (category) => {
-  if (!captureTrip().isCurrent() || !hasCategory(category.id)) return
+  if (!captureTrip().isCurrent() || isArchived.value || isDeletingCategory.value ||
+    !hasCategory(category.id) || isCategoryBusy(category.id)) return
   deleteTargetCategoryId.value = ''
   categoryToDelete.value = category
 }
@@ -543,75 +697,101 @@ const closeDeleteCategory = () => {
 const confirmDeleteCategory = async () => {
   const category = categoryToDelete.value
   const context = captureTrip()
-  if (!context.isCurrent() || !category || !hasCategory(category.id) || isDeletingCategory.value) return
+  if (!context.isCurrent() || !canDeleteCategory.value) return
 
-  isDeletingCategory.value = true
+  const moveTo = deleteTargetCategoryId.value || null
+  deletingCategory.value = { id: category.id, moveTo }
   try {
-    const moveTo = deleteTargetCategoryId.value || null
     const query = moveTo ? `?move_to=${moveTo}` : ''
     const res = await api.delete(`/trips/${context.id}/categories/${category.id}${query}`, undefined, { allowEmpty: true })
     if (!context.isCurrent()) return
+    categories.value = categories.value.filter(cat => cat.id !== category.id)
     categoryToDelete.value = null
     toast.success(res?.message || 'Категорію видалено.')
     await refreshAfterWrite(context)
+    if (!context.isCurrent()) return
+    const destination = categories.value.find(cat => sameTrip(cat.id, moveTo)) ?? null
+    for (const item of itemSnapshot.value?.items ?? []) {
+      if (sameTrip(item.category_id, category.id)) {
+        Object.assign(item, { category_id: moveTo ? Number(moveTo) : null, category: destination })
+      }
+    }
   } catch (error) {
-    if (context.isCurrent()) toast.error(error.message)
+    if (context.isCurrent()) reportFormWriteError(error, `category:delete:${category.id}`)
   } finally {
-    if (context.isCurrent()) isDeletingCategory.value = false
+    if (context.isCurrent()) deletingCategory.value = null
   }
 }
 
-const addItem = (payload) => {
+const canAddToCategory = id => !isArchived.value && !isManagingTrip.value && !isCategoryBeingRemoved(id) && hasCategory(id)
+
+const addItem = async (payload, onSuccess) => {
   const context = captureTrip()
-  if (!hasCategory(payload.categoryId)) return
-  return writeAndRefresh(context, () => api.post('/items/', {
-    name: payload.name,
-    trip_id: Number(context.id),
-    category_id: Number(payload.categoryId),
-    quantity: payload.quantity ?? 1,
-    note: payload.note || null,
-    is_critical: payload.is_critical ?? false
-  }, { allowEmpty: true }), 'Річ додано до списку.', isAddingItem)
+  const name = payload.name.trim()
+  if (!context.isCurrent() || isAddingItem.value || !canAddToCategory(payload.categoryId)) return
+  const quantity = parseItemQuantity(payload.quantity)
+  if (quantity === null) {
+    toast.error(itemQuantityError)
+    return
+  }
+  addingItemCategoryId.value = payload.categoryId
+  try {
+    await writeAndRefresh(context, () => api.post('/items/', {
+      name,
+      trip_id: Number(context.id),
+      category_id: Number(payload.categoryId),
+      quantity,
+      note: payload.note || null,
+      is_critical: payload.is_critical ?? false
+    }, { validate: data => Number.isSafeInteger(data.id) && data.id > 0 && Array.isArray(data.assignments) }),
+    'Річ додано до списку.', undefined, undefined, undefined, onSuccess, reportCreateError)
+  } finally {
+    if (context.isCurrent()) addingItemCategoryId.value = null
+  }
 }
 
 // Взяти річ через чекбокс: кожен учасник «бере» свій слот (поки є місця = quantity)
 const writeAssignment = async (id, write, { message, reloadOn429 = false } = {}) => {
   const context = captureTrip()
-  if (!context.isCurrent() || pendingItemId.value !== null || !hasItem(id)) return
-  pendingItemId.value = id
+  const release = claimItem(context, id)
+  if (!release) return
   try {
-    const updated = await write()
+    let updated
+    try {
+      updated = await write()
+    } catch (error) {
+      if (!context.isCurrent()) return
+      toast.error(error.message)
+      // Навіть при помилці синхронізуємо список, щоб чекбокс повернувся
+      // до фактичного стану на сервері.
+      if (error.status !== 429 || reloadOn429) await refreshItemsAfterWrite(context)
+      return
+    }
     if (!context.isCurrent()) return
     if (message) toast.success(message)
     await refreshItemsAfterWrite(context, updated)
-  } catch (error) {
-    if (!context.isCurrent()) return
-    toast.error(error.message)
-    // Навіть при помилці синхронізуємо список, щоб чекбокс повернувся
-    // до фактичного стану на сервері.
-    if (error.status !== 429 || reloadOn429) {
-      if (fullTripRead.value) await refreshAfterWrite(context)
-      else {
-        invalidateTripRead()
-        await refreshTripStats(context, true)
-      }
-    }
   } finally {
-    if (context.isCurrent()) pendingItemId.value = null
+    release()
   }
 }
 
 const toggleItemAssignment = (item) => {
-  const assignedByMe = (item.assignments || []).some(a => a.user.id === currentUserId.value)
+  const assignedByMe = findItem(item.id)?.assignments?.some(a => a.user.id === currentUserId.value)
   return writeAssignment(item.id, () => assignedByMe
     ? api.delete(`/items/${item.id}/assign`, undefined, itemResponse(item.id))
     : api.post(`/items/${item.id}/assign`, { quantity: 1 }, itemResponse(item.id)))
 }
 
 // Зміна своєї кількості через степер (лише для своєї позначки)
-const changeMyQuantity = ({ itemId, quantity }) => writeAssignment(itemId, () => quantity <= 0
-  ? api.delete(`/items/${itemId}/assign`, undefined, itemResponse(itemId))
-  : api.post(`/items/${itemId}/assign`, { quantity }, itemResponse(itemId)))
+const changeMyQuantity = ({ itemId, quantity }) => {
+  if (quantity === 0) return writeAssignment(itemId, () => api.delete(`/items/${itemId}/assign`, undefined, itemResponse(itemId)))
+  const qty = parseItemQuantity(quantity)
+  if (qty === null) {
+    toast.error(itemQuantityError)
+    return
+  }
+  return writeAssignment(itemId, () => api.post(`/items/${itemId}/assign`, { quantity: qty }, itemResponse(itemId)))
+}
 
 // Зняти річ, яку взяв інший учасник, — доступно тільки організатору поїздки
 const unassignOther = ({ item, user }) => writeAssignment(item.id,
@@ -619,109 +799,130 @@ const unassignOther = ({ item, user }) => writeAssignment(item.id,
   { message: `Позначку ${displayUser(user)} знято. Річ знову вільна.`, reloadOn429: true })
 
 // Зміна кількості після створення (тільки автор або організатор)
-const updateItemQuantity = ({ id, quantity }) => {
+const updateItemQuantity = ({ id, quantity }, onSuccess) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !hasItem(id)) return
-  const qty = Number(quantity)
-  if (!qty || qty < 1) {
-    toast.error('Кількість має бути не менше 1')
+  if (!context.isCurrent()) return
+  const qty = parseItemQuantity(quantity)
+  if (qty === null) {
+    toast.error(itemQuantityError)
     return
   }
-
-  return writeAndRefresh(context, () => api.patch(`/items/${id}`, { quantity: qty }, { allowEmpty: true }),
-    'Кількість оновлено.')
+  const item = findItem(id)
+  if (!item || isItemBusy(item) || isFormWriteBlocked(`item:quantity:${id}`)) return
+  if (qty < (item.assignments ?? []).reduce((sum, assignment) => sum + assignment.quantity, 0)) {
+    toast.error('Кількість не може бути меншою за кількість уже розібраних одиниць.')
+    return
+  }
+  if (item.quantity === qty) return
+  return writeItem(context, id, { quantity: qty }, 'Кількість оновлено.', `item:quantity:${id}`, onSuccess)
 }
 
 // Зняти мітку «Важлива» (тільки автор або організатор) — після цього річ можна видалити
 const unmarkCritical = (item) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !hasItem(item.id)) return
+  const current = findItem(item.id)
+  if (!context.isCurrent() || isArchived.value || !current?.is_critical || isItemBusy(current)) return
   if (!confirm(`Зняти мітку «Важлива» з речі "${item.name}"? Після цього її можна буде видалити.`)) return
 
-  return writeAndRefresh(context, () => api.patch(`/items/${item.id}`, { is_critical: false }, { allowEmpty: true }),
-    'Мітку «Важлива» знято.')
+  return writeItem(context, item.id, { is_critical: false }, 'Мітку «Важлива» знято.')
 }
 
 // Перенесення речі в іншу категорію через drag & drop (тільки організатор або автор речі)
 const moveItem = ({ itemId, categoryId }) => {
   const context = captureTrip()
-  if (!hasItem(itemId) || (categoryId !== null && !hasCategory(categoryId))) return
-  return writeAndRefresh(context, () => api.patch(`/items/${itemId}`, { category_id: categoryId }, { allowEmpty: true }),
-    'Річ переміщено.')
+  const item = findItem(itemId)
+  if (!item || String(item.category_id) === String(categoryId) || (categoryId !== null && !hasCategory(categoryId))) return
+  return writeItem(context, itemId, { category_id: categoryId }, 'Річ переміщено.')
 }
 
 // Перейменування речі (тільки організатор або автор речі)
-const renameItem = ({ id, name }) => {
+const renameItem = ({ id, name }, onSuccess) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !hasItem(id)) return
+  if (!context.isCurrent()) return
   if (!name || name.trim().length < 2) {
     toast.error('Назва речі має містити щонайменше 2 символи')
     return
   }
 
-  return writeAndRefresh(context, () => api.patch(`/items/${id}`, { name: name.trim() }, { allowEmpty: true }),
-    'Річ перейменовано.')
+  if (findItem(id)?.name === name.trim()) return
+  return writeItem(context, id, { name: name.trim() }, 'Річ перейменовано.', `item:rename:${id}`, onSuccess)
 }
 
 // Видалення речі (тільки організатор або автор речі)
 const deleteItem = (itemId) => {
   const context = captureTrip()
-  if (!context.isCurrent() || !hasItem(itemId)) return
+  const item = findItem(itemId)
+  if (!context.isCurrent() || isArchived.value || !item || item.is_critical || isItemBusy(item)) return
   if (!confirm('Видалити цю річ зі списку?')) return
 
-  return writeAndRefresh(context, () => api.delete(`/items/${itemId}`, undefined, { allowEmpty: true }),
-    'Річ видалено.')
+  return writeItem(context, itemId, null, 'Річ видалено.')
 }
 
 // Перейменування поїздки (тільки організатор)
-const renameTrip = (newTitle) => {
+const renameTrip = (newTitle, onSuccess) => {
   const context = captureTrip()
-  if (!context.isCurrent()) return
+  if (!context.isCurrent() || isArchived.value || tripBusy.value || isFormWriteBlocked('trip:title')) return
   if (!newTitle || newTitle.trim().length < 3) {
     toast.error('Назва поїздки має містити щонайменше 3 символи')
     return
   }
+  const title = newTitle.trim()
+  if (trip.value.title === title) return
   return writeAndRefresh(context,
-    () => api.patch(`/trips/${context.id}`, { title: newTitle.trim() }, { allowEmpty: true }),
-    'Поїздку перейменовано.')
+    () => api.patch(`/trips/${context.id}`, { title }, tripResponse(context.id)),
+    'Поїздку перейменовано.', isEditingTrip, () => { trip.value = { ...trip.value, title } }, 'trip:title', onSuccess)
 }
 
-const writeTrip = async (context, write, message) => {
-  if (!context.isCurrent()) return
+const writeTrip = async (context, write, message, busy, fields, formKey, onSuccess) => {
+  if (!context.isCurrent() || tripBusy.value) return
+  busy.value = true
   const isSameReadVersion = captureTripRead(context)
   try {
-    const fresh = await write(tripResponse(context.id))
+    let fresh
+    try {
+      fresh = await write(tripResponse(context.id))
+    } catch (error) {
+      if (context.isCurrent()) reportFormWriteError(error, formKey)
+      return
+    }
     if (!context.isCurrent()) return
+    onSuccess?.()
     toast.success(message)
-    if (!isSameReadVersion() || fullTripRead.value) await refreshAfterWrite(context)
-    else {
+    if (!isSameReadVersion() || fullTripRead.value) {
+      trip.value = { ...trip.value, ...Object.fromEntries(fields.map(field => [field, fresh[field]])) }
+      await refreshAfterWrite(context)
+    } else {
       invalidateTripRead()
       trip.value = fresh
     }
-  } catch (error) {
-    if (context.isCurrent()) toast.error(error.message)
+  } finally {
+    if (context.isCurrent()) busy.value = false
   }
 }
 
 // Архівація / розархівація поїздки (тільки організатор)
 const archiveTrip = () => {
   const context = captureTrip()
-  if (!context.isCurrent() || !confirm('Архівувати поїздку? Вона зникне зі списку активних, але всі дані збережуться.')) return
+  if (!context.isCurrent() || isArchived.value || !canManageTripNow.value ||
+    !confirm('Архівувати поїздку? Вона зникне зі списку активних, але всі дані збережуться.')) return
   return writeTrip(context, response => api.post(`/trips/${context.id}/archive`, undefined, response),
-    'Поїздку заархівовано.')
+    'Поїздку заархівовано.', isManagingTrip, ['is_archived'])
 }
 
 const unarchiveTrip = () => {
   const context = captureTrip()
+  if (!isArchived.value || !canManageTripNow.value) return
   return writeTrip(context, response => api.post(`/trips/${context.id}/unarchive`, undefined, response),
-    'Поїздку повернуто з архіву.')
+    'Поїздку повернуто з архіву.', isManagingTrip, ['is_archived'])
 }
 
 // Зміна дат поїздки (тільки організатор)
-const changeTripDates = ({ start_date, end_date }) => {
+const changeTripDates = ({ start_date, end_date }, onSuccess) => {
   const context = captureTrip()
+  if (!context.isCurrent() || isArchived.value || isFormWriteBlocked('trip:dates') ||
+    ((trip.value.start_date ?? null) === start_date && (trip.value.end_date ?? null) === end_date)) return
   return writeTrip(context, response => api.patch(`/trips/${context.id}`, { start_date, end_date }, response),
-    'Дати поїздки збережено.')
+    'Дати поїздки збережено.', isEditingTrip, ['start_date', 'end_date'], 'trip:dates', onSuccess)
 }
 
 const isCurrentRoute = () => route.name === 'TripDetail'
@@ -757,33 +958,40 @@ const retryTripRead = () => {
 const resetTrip = () => {
   tripSeq.value++
   invalidateTripRead()
+  invalidateItemsRead()
+  latestWriteRefresh = null
   fullTripRead.value = null
   clearTimeout(itemSearchTimer)
   trip.value = null
   currentUserId.value = null
   currentUserError.value = ''
   categories.value = []
-  items.value = []
+  itemSnapshot.value = null
   itemSearchInput.value = ''
-  itemQ.value = ''
   tripReadError.value = ''
   categoriesReadError.value = ''
-  itemsReadError.value = ''
+  itemsReadError.value = null
   accessError.value = null
   historyVersion.value = 0
   tripActionCompleted.value = false
   membershipVersion.value = 0
   tripAction.value = null
   isManagingTrip.value = false
+  isEditingTrip.value = false
   closeCopyModal()
   copySourceTrips.value = []
   isCopyingTrip.value = false
   categoryToDelete.value = null
   deleteTargetCategoryId.value = ''
-  isDeletingCategory.value = false
-  pendingItemId.value = null
-  isAddingItem.value = false
+  deletingCategory.value = null
+  pendingItems.value.clear()
+  pendingCategories.value.clear()
+  addingItemCategoryId.value = null
   isCreatingCategory.value = false
+  createdCategoryId.value = null
+  unknownFormWrites.value.clear()
+  checkingFormWrites.value = false
+  formWritesChecked.value = false
   isLoading.value = false
 }
 
@@ -824,6 +1032,12 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
     </div>
 
     <div v-if="!isLoading && !accessError && currentUserId !== null && trip">
+      <div v-if="unknownFormWrites.size" class="error form-write-review" role="alert">
+        <p>Результат збереження невідомий. Перевірте, чи зміни вже застосовано. Якщо так, не надсилайте їх знову.</p>
+        <p v-if="!canCheckFormWrites && !formWritesChecked">Відкрийте вкладку «Речі» та очистіть пошук, щоб перевірити повний список.</p>
+        <button v-if="formWritesChecked" type="button" class="btn-cancel" @click="acknowledgeFormWrites">Я перевірив(-ла) зміни</button>
+        <button v-else type="button" class="btn-cancel" :disabled="!canCheckFormWrites || checkingFormWrites" @click="checkFormWrites">Оновити дані для перевірки</button>
+      </div>
       
       <!-- плашка архіву: режим перегляду -->
       <div v-if="isArchived" class="archive-banner">
@@ -837,6 +1051,10 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
         :currentUserId="currentUserId" 
         :isParticipant="isParticipant"
         :is-archived="isArchived"
+        :trip-busy="tripBusy"
+        :title-save-blocked="isFormWriteBlocked('trip:title')"
+        :dates-save-blocked="isFormWriteBlocked('trip:dates')"
+        :can-change-archive="canManageTripNow"
         @leave="askTripAction('leave')"
         @delete="askTripAction('delete')"
         @rename="renameTrip"
@@ -894,28 +1112,53 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
         <TripItemForm
           v-if="!isArchived"
           :categories="categories"
+          :can-add-to-category="canAddToCategory"
           :is-adding-item="isAddingItem"
-          :is-creating-category="isCreatingCategory"
+          :is-creating-category="isCreatingCategory || isManagingTrip"
+          v-model:created-category-id="createdCategoryId"
           @add-item="addItem"
           @create-category="createCategory"
         />
 
         <!-- наслідування речей з минулої поїздки (приховано в архіві) -->
         <div v-if="!isArchived" class="copy-trip-section">
-          <button class="copy-trip-btn" @click="openCopyModal">
+          <button class="copy-trip-btn" :disabled="isManagingTrip || isCopyingTrip || isDeletingCategory" @click="openCopyModal">
             ↩ Наслідувати речі з іншої поїздки
           </button>
         </div>
 
         <!-- список речей -->
+        <label v-if="!itemsReadError || itemSnapshot || itemSearchInput" class="items-search">
+          Пошук речей
+          <input v-model="itemSearchInput" class="search-input" type="search" />
+        </label>
+        <div v-if="itemsReadError && hasItemsSnapshot" class="items-read-error items-stale-notice" role="status">
+          <span>Дані списку речей можуть бути застарілими.{{ itemsReadError.isNetwork ? ' Перевірте підключення до інтернету.' : '' }}</span>
+          <button type="button" class="btn-cancel" :disabled="itemsLoading" @click="retryItemsRead">Оновити дані</button>
+        </div>
+        <div v-else-if="itemsReadError" class="items-read-error error" role="alert">
+          <p>{{ itemQ ? 'Не вдалося виконати пошук речей.' : 'Не вдалося завантажити список речей.' }}{{ itemsReadError.isNetwork ? ' Перевірте підключення до інтернету.' : '' }}</p>
+          <button type="button" class="btn-cancel" :disabled="itemsLoading" @click="retryItemsRead">Спробувати ще раз</button>
+        </div>
+        <p v-else-if="itemsLoading || !hasItemsSnapshot" class="loading" role="status">
+          {{ hasItemsSnapshot ? 'Оновлюємо список речей…' : 'Завантажуємо список речей…' }}
+        </p>
+        <p v-else-if="!items.length" class="items-empty">
+          {{ itemQ ? 'За вашим запитом нічого не знайдено' : 'У цій поїздці поки немає жодної речі.' }}
+        </p>
         <TripItemList
+          v-show="hasItemsSnapshot && (!itemQ || items.length > 0)"
           :key="tripId"
           :groupedItems="groupedItems"
+          :is-searching="!!itemQ"
           :categories="categories"
           :current-user-id="currentUserId"
           :owner-id="trip.owner?.id"
           :is-archived="isArchived"
-          :pending-item-id="pendingItemId"
+          :is-item-busy="isItemBusy"
+          :is-category-busy="isCategoryBusy"
+          :is-category-being-removed="isCategoryBeingRemoved"
+          :is-form-write-blocked="isFormWriteBlocked"
           @toggle="toggleItemAssignment"
           @unassign-other="unassignOther"
           @update-my-quantity="changeMyQuantity"
@@ -974,9 +1217,9 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
           <p v-if="tripAction.error" class="trip-action-error" role="alert">{{ tripAction.error }}</p>
           <div class="modal-actions">
             <button ref="cancelTripActionButton" type="button" class="btn-cancel" :disabled="isManagingTrip" @click="closeTripAction">Скасувати</button>
-            <button v-if="tripAction.offerArchive && !isArchived" type="button" class="btn-cancel" :disabled="isManagingTrip"
+            <button v-if="tripAction.offerArchive && !isArchived" type="button" class="btn-cancel" :disabled="!canManageTripNow"
               @click="closeTripAction(); archiveTrip()">Архівувати натомість</button>
-            <button type="button" class="btn-danger" :disabled="isManagingTrip || tripAction.loadingBalance" @click="confirmTripAction">
+            <button type="button" class="btn-danger" :disabled="!canManageTripNow || tripAction.loadingBalance" @click="confirmTripAction">
               {{ isManagingTrip ? 'Зачекайте…' : tripActionLabels[tripAction.kind] }}
             </button>
           </div>
@@ -988,15 +1231,16 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
         <div class="delete-cat-modal">
           <h3>Видалити категорію «{{ categoryToDelete.name }}»?</h3>
           <p class="hint">
-            <template v-if="toDeleteItemCount > 0">
+            <template v-if="!hasCategoryItemCount">Повна кількість речей у категорії невідома. Оберіть, куди перенести її речі.</template>
+            <template v-else-if="toDeleteItemCount > 0">
               Речей у категорії: {{ toDeleteItemCount }}. Оберіть, куди їх перенести.
             </template>
             <template v-else>У категорії немає речей.</template>
           </p>
-          <label v-if="toDeleteItemCount > 0" class="move-select">
+          <label v-if="!hasCategoryItemCount || toDeleteItemCount > 0" class="move-select">
             <span>Перенести речі до:</span>
-            <select v-model="deleteTargetCategoryId">
-              <option value="">«Інше» (без категорії)</option>
+            <select v-model="deleteTargetCategoryId" :disabled="isDeletingCategory">
+              <option value="">Без категорії</option>
               <option v-for="c in otherCategories" :key="c.id" :value="c.id">{{ c.name }}</option>
             </select>
           </label>
@@ -1004,7 +1248,7 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
             <button class="btn-cancel" :disabled="isDeletingCategory" @click="closeDeleteCategory">
               Скасувати
             </button>
-            <button class="btn-danger" :disabled="isDeletingCategory" @click="confirmDeleteCategory">
+            <button class="btn-danger" :disabled="!canDeleteCategory" @click="confirmDeleteCategory">
               {{ isDeletingCategory ? 'Видалення...' : 'Видалити' }}
             </button>
           </div>
@@ -1030,12 +1274,14 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
   max-width: 800px;
   margin: 0 auto;
 }
-.archive-banner {
+.archive-banner, .items-stale-notice {
   background: #fff8e1;
   border: 1px solid #f1c40f;
   color: #7d6608;
-  padding: 10px 16px;
   border-radius: 8px;
+}
+.archive-banner {
+  padding: 10px 16px;
   font-size: 14px;
   font-weight: bold;
   margin-bottom: 20px;
@@ -1044,6 +1290,38 @@ onUnmounted(() => window.removeEventListener('focus', onTripFocus))
   text-align: center;
   color: #666;
   margin-top: 20px;
+}
+.items-search {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+  color: #34495e;
+  font-size: 14px;
+}
+.search-input {
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid #ccc;
+  border-radius: 8px;
+  font-size: 15px;
+  box-sizing: border-box;
+}
+.search-input:focus {
+  outline: none;
+  border-color: #42b883;
+}
+.items-stale-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  font-size: 12px;
+  margin-bottom: 12px;
+}
+.items-empty {
+  color: #7f8c8d;
+  font-size: 13px;
 }
 .packing-progress-card {
   background: white;
